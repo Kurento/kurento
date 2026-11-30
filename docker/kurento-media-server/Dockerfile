@@ -128,6 +128,14 @@ echo "deb [signed-by=/etc/apt/keyrings/kurento.gpg] http://ubuntu.openvidu.io/$K
 # follow, so a different value makes all of them miss the cache.
 ARG KMS_APT_STATE="unset"
 
+# Apply the latest Ubuntu updates (security fixes for glibc, GLib, OpenSSL,
+# etc.) on top of the base image, which can be weeks old.
+# NOTE: Placed after KMS_APT_STATE so this layer is not reused from the build
+# cache forever: it is rebuilt every time new Kurento packages are published.
+RUN \
+apt-get $APT_ARGS update && apt-get $APT_ARGS upgrade --yes \
+&& rm -rf /var/lib/apt/lists/*
+
 # Install GStremer Rust rtp plugins (custom build for kurento, needed for AV1 RTP support)
 RUN \ 
 apt-get $APT_ARGS update  \
