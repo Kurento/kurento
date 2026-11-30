@@ -19,6 +19,7 @@
 
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
+#include <gst/video/video-event.h>
 #include <glib.h>
 
 /* *INDENT-OFF* */
@@ -376,6 +377,54 @@ GST_START_TEST (check_kms_utils_drop_until_keyframe_bufferlist)
 
 GST_END_TEST;
 
+static GstPadProbeReturn
+count_upstream_event_probe (GstPad * pad, GstPadProbeInfo * info,
+    gpointer user_data)
+{
+  gint *count = user_data;
+
+  (*count)++;
+
+  return GST_PAD_PROBE_DROP;
+}
+
+/* An element that is not in a pipeline has no clock: the requests must not
+ * generate any critical, and none is dropped as there is no time reference to
+ * limit them */
+GST_START_TEST (check_kms_utils_control_key_frames_request_no_clock)
+{
+  GstElement *identity = gst_element_factory_make ("identity", NULL);
+  GstPad *srcpad;
+  gint count = 0, i;
+
+  fail_unless (identity != NULL);
+  /* PAUSED activates the pads, but the element still has no clock */
+  fail_unless_equals_int (gst_element_set_state (identity, GST_STATE_PAUSED),
+      GST_STATE_CHANGE_SUCCESS);
+  fail_unless (GST_ELEMENT_CLOCK (identity) == NULL);
+
+  srcpad = gst_element_get_static_pad (identity, "src");
+  kms_utils_control_key_frames_request_duplicates (srcpad);
+  /* Added after the one under test: it is only reached if that one lets the
+   * event pass */
+  gst_pad_add_probe (srcpad, GST_PAD_PROBE_TYPE_EVENT_UPSTREAM,
+      count_upstream_event_probe, &count, NULL);
+
+  for (i = 0; i < 3; i++) {
+    gst_pad_send_event (srcpad,
+        gst_video_event_new_upstream_force_key_unit (GST_CLOCK_TIME_NONE, TRUE,
+            i));
+  }
+
+  fail_unless_equals_int (count, 3);
+
+  g_object_unref (srcpad);
+  gst_element_set_state (identity, GST_STATE_NULL);
+  g_object_unref (identity);
+}
+
+GST_END_TEST;
+
 /* Suite initialization */
 static Suite *
 utils_suite (void)
@@ -392,6 +441,8 @@ utils_suite (void)
   
   tcase_add_test (tc_chain, check_kms_utils_drop_until_keyframe_buffer);
   tcase_add_test (tc_chain, check_kms_utils_drop_until_keyframe_bufferlist);
+  tcase_add_test (tc_chain,
+      check_kms_utils_control_key_frames_request_no_clock);
 
   return s;
 }

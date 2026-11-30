@@ -132,9 +132,16 @@ new_sample_post_handler (GstElement * appsink, gpointer user_data)
 
     g_object_set_qdata_full (G_OBJECT (GST_OBJECT_PARENT (appsrc)),
         base_time_data_quark (), base_time, release_gst_clock);
-    *base_time =
-        gst_clock_get_time (clock) - gst_element_get_base_time (appsrc);
-    g_object_unref (clock);
+    if (clock == NULL) {
+      /* The appsrc has not got the clock of its pipeline yet, so its running
+       * time is zero: that is the base time that the stream starts from. */
+      GST_DEBUG_OBJECT (appsrc, "No clock yet, using a base time of zero");
+      *base_time = 0;
+    } else {
+      *base_time =
+          gst_clock_get_time (clock) - gst_element_get_base_time (appsrc);
+      g_object_unref (clock);
+    }
     GST_DEBUG ("Setting base time to: %" G_GUINT64_FORMAT, *base_time);
   }
 
