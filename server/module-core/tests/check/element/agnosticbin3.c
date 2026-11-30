@@ -1609,6 +1609,31 @@ GST_START_TEST (replay_after_eos_transcoding_test)
   }
   gst_object_unref (encoder);
 
+  /* The enctreebin takes the first encoder that can produce the caps (it
+   * prefers openh264enc): the test has to exercise the encoder it names */
+  {
+    GstCaps *out_caps = gst_caps_from_string (replay_encoders[__i__].caps);
+    GList *l, *list = gst_element_factory_list_get_elements
+        (GST_ELEMENT_FACTORY_TYPE_VIDEO_ENCODER, GST_RANK_NONE);
+    gboolean other = FALSE;
+
+    for (l = list; l != NULL; l = l->next) {
+      GstElementFactory *f = GST_ELEMENT_FACTORY (l->data);
+
+      if (g_strcmp0 (GST_OBJECT_NAME (f), replay_encoders[__i__].encoder) != 0
+          && gst_element_factory_can_src_any_caps (f, out_caps)) {
+        other = TRUE;
+        GST_WARNING ("%s could be chosen instead", GST_OBJECT_NAME (f));
+      }
+    }
+    gst_plugin_feature_list_free (list);
+    gst_caps_unref (out_caps);
+    if (other) {
+      GST_WARNING ("Another encoder can produce the caps, skipping");
+      return;
+    }
+  }
+
   g_mutex_init (&data.mutex);
   g_cond_init (&data.cond);
   data.buffers = 0;

@@ -70,8 +70,9 @@ struct _KmsEncTreeBinPrivate
   /* EOS went through the encoder: it has been drained and, if a new stream
    * arrives, it has to be reset before encoding it */
   gint eos_seen;
-  /* The encoder is being reset: its flush events do not leave the tree bin */
-  gboolean resetting;
+  /* Sequence number of the flush events that reset the encoder (0 if none):
+   * the encoder forwards the same events, which do not leave the tree bin */
+  guint reset_seqnum;
 };
 
 static const gchar *
@@ -461,10 +462,12 @@ static GstPadProbeReturn
 enc_src_flush_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
 {
   KmsEncTreeBin *self = data;
+  GstEvent *event = gst_pad_probe_info_get_event (info);
+  guint seqnum = g_atomic_int_get (&self->priv->reset_seqnum);
 
-  /* Only set while the encoder is reset from its own sink pad (same
-   * thread), so there is no race */
-  return self->priv->resetting ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+  /* Only the flush events of the reset are dropped, not the ones of a seek */
+  return (seqnum != 0 && GST_EVENT_SEQNUM (event) == seqnum) ?
+      GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
 }
 
 static GstPadProbeReturn
@@ -506,15 +509,28 @@ enc_sink_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
 
   if (GST_EVENT_TYPE (event) == GST_EVENT_EOS) {
     g_atomic_int_set (&self->priv->eos_seen, TRUE);
+  } else if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_STOP) {
+    /* A flush of the stream (a seek) resets the encoder by itself; not the
+     * ones of the reset below */
+    if (GST_EVENT_SEQNUM (event) !=
+        (guint32) g_atomic_int_get (&self->priv->reset_seqnum)) {
+      g_atomic_int_set (&self->priv->eos_seen, FALSE);
+    }
   } else if (GST_EVENT_TYPE (event) == GST_EVENT_STREAM_START
       && g_atomic_int_compare_and_exchange (&self->priv->eos_seen, TRUE,
           FALSE)) {
+    GstEvent *start = gst_event_new_flush_start ();
+    GstEvent *stop = gst_event_new_flush_stop (FALSE);
+    guint seqnum = gst_util_seqnum_next ();
+
     GST_DEBUG_OBJECT (self, "New stream after EOS, resetting the encoder");
 
-    self->priv->resetting = TRUE;
-    gst_pad_send_event (pad, gst_event_new_flush_start ());
-    gst_pad_send_event (pad, gst_event_new_flush_stop (FALSE));
-    self->priv->resetting = FALSE;
+    gst_event_set_seqnum (start, seqnum);
+    gst_event_set_seqnum (stop, seqnum);
+    g_atomic_int_set (&self->priv->reset_seqnum, seqnum);
+    gst_pad_send_event (pad, start);
+    gst_pad_send_event (pad, stop);
+    g_atomic_int_set (&self->priv->reset_seqnum, 0);
   }
 
   return GST_PAD_PROBE_OK;
