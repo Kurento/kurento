@@ -22,7 +22,10 @@
 #include <MediaPipelineImpl.hpp>
 #include <objects/WebRtcEndpointImpl.hpp>
 #include <IceCandidate.hpp>
+#include <functional>
+#include <initializer_list>
 #include <mutex>
+#include <vector>
 #include <thread>
 #include <condition_variable>
 #include <ModuleManager.hpp>
@@ -49,6 +52,12 @@ using namespace kurento;
 using namespace boost::unit_test;
 
 static const int TIMEOUT = 5; /* seconds */
+
+/* Bounded wait for the DTLS tests. It must be shorter than the Boost timeout of
+ * the test case (15 s, minus what the test spends before waiting): if the wait
+ * outlasted it, Boost would abort the test case with SIGALRM, which does not
+ * unwind the stack, and the endpoints could not be released. */
+static const int DTLS_TIMEOUT = 12; /* seconds */
 
 static const std::string CAND_PREFIX = "candidate:";
 
@@ -182,6 +191,10 @@ createWebrtc (bool use_data_channels = false)
 static void
 releaseWebRtc (std::shared_ptr<WebRtcEndpointImpl> &ep)
 {
+  if (!ep) {
+    return;
+  }
+
   std::string id = ep->getId();
   std::weak_ptr<WebRtcEndpointImpl> weak (ep);
 
@@ -211,6 +224,71 @@ releaseWebRtc (std::shared_ptr<WebRtcEndpointImpl> &ep)
     std::abort ();
   }
 }
+
+/* Releases (and waits for the destruction of) the endpoints it is given when
+ * it goes out of scope, so that a test that exits by an exception (e.g.
+ * processOffer() or gatherCandidates() throwing) cannot leave endpoints alive
+ * with signal handlers that reference its dead stack frame.
+ *
+ * Usage: declare it as the LAST local variable of the test function that the
+ * handlers capture (locals are destroyed in reverse order of declaration, so
+ * the guard runs first, while everything the handlers use is still alive) and
+ * before the first call that can throw. The normal path keeps calling
+ * releaseWebRtc() explicitly: it nulls the pointers, and the guard skips those.
+ *
+ * Limits: this only covers C++ exceptions and normal returns. If Boost aborts
+ * the test case with a signal (timeout via SIGALRM, SIGSEGV, ...) it leaves the
+ * test function with siglongjmp, which does not unwind the stack and so does
+ * not run destructors. */
+class ReleaseGuard
+{
+public:
+  ReleaseGuard (std::initializer_list<std::shared_ptr<WebRtcEndpointImpl> *> eps)
+    : endpoints (eps) {}
+
+  ~ReleaseGuard ()
+  {
+    // Never throw from a destructor: it may be running during unwinding.
+    for (auto ep : endpoints) {
+      try {
+        releaseWebRtc (*ep);
+      } catch (const std::exception &e) {
+        std::cerr << "ReleaseGuard: error releasing endpoint: " << e.what ()
+                  << std::endl;
+      } catch (...) {
+        std::cerr << "ReleaseGuard: unknown error releasing endpoint"
+                  << std::endl;
+      }
+    }
+  }
+
+  ReleaseGuard (const ReleaseGuard &) = delete;
+  ReleaseGuard &operator= (const ReleaseGuard &) = delete;
+
+private:
+  std::vector<std::shared_ptr<WebRtcEndpointImpl> *> endpoints;
+};
+
+/* Runs a callable when it goes out of scope; exceptions are swallowed. */
+class ScopeExit
+{
+public:
+  explicit ScopeExit (std::function<void ()> fn) : fn (std::move (fn)) {}
+
+  ~ScopeExit ()
+  {
+    try {
+      fn ();
+    } catch (...) {
+    }
+  }
+
+  ScopeExit (const ScopeExit &) = delete;
+  ScopeExit &operator= (const ScopeExit &) = delete;
+
+private:
+  std::function<void ()> fn;
+};
 
 static std::shared_ptr <MediaElementImpl>
 createTestSrc (void)
@@ -243,6 +321,7 @@ gathering_done ()
   std::mutex mtx;
   std::unique_lock<std::mutex> lck (mtx);
   std::shared_ptr <WebRtcEndpointImpl> webRtcEp = createWebrtc();
+  ReleaseGuard guard {&webRtcEp};
 
   webRtcEp->signalIceGatheringDone.connect ([&] (IceGatheringDone event) {
     gathering_done = true;
@@ -275,6 +354,8 @@ ice_state_changes (bool useIpv6)
 
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
+
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
 
   webRtcEpOfferer->setName ("offerer");
   webRtcEpAnswerer->setName ("answerer");
@@ -330,6 +411,8 @@ dtls_connection_state_changes (bool useIpv6)
 
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
+
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
 
   webRtcEpOfferer->setName ("offerer");
   webRtcEpAnswerer->setName ("answerer");
@@ -444,6 +527,8 @@ dtls_quick_connection_dtls_client_test (bool useIpv6)
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
 
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
+
   webRtcEpOfferer->setName ("offerer");
   webRtcEpAnswerer->setName ("answerer");
 
@@ -510,7 +595,7 @@ dtls_quick_connection_dtls_client_test (bool useIpv6)
   webRtcEpOfferer->gatherCandidates ();
   webRtcEpAnswerer->gatherCandidates ();
 
-  if (!cv.wait_for (lck, std::chrono::seconds (4*TIMEOUT), [&] () {
+  if (!cv.wait_for (lck, std::chrono::seconds (DTLS_TIMEOUT), [&] () {
     return ((offerer_dtls_connection_state.getValue() == DtlsConnectionState::CONNECTED) && (answerer_dtls_connection_state.getValue() == DtlsConnectionState::CONNECTED));
   }) ) {
     BOOST_ERROR ("Timeout waiting for ICE state change");
@@ -558,6 +643,18 @@ dtls_quick_connection_dtls_server_test (bool useIpv6)
 
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
+
+  // Declared before the endpoint guard, so it runs after it: once the
+  // endpoints are gone no handler can write async_deliver any more.
+  ScopeExit threadGuard ([&] () {
+    if (async_deliver && async_deliver->joinable ()) {
+      if (async_deliver) {
+    async_deliver->join ();
+  }
+
+    }
+  });
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
 
   webRtcEpOfferer->setName ("offerer");
   webRtcEpAnswerer->setName ("answerer");
@@ -611,7 +708,7 @@ dtls_quick_connection_dtls_server_test (bool useIpv6)
     });
 
 
-  webRtcEpAnswerer->signalDtlsConnectionStateChange.connect ([&] (
+  webRtcEpAnswerer->signalDtlsConnectionStateChange.connect ([&, weakOfferer] (
     DtlsConnectionStateChange event) {
       answerer_dtls_connection_state = *(event.getState());
       GST_WARNING ("Answerer DTLS connect state change %s", offerer_dtls_connection_state.getString().c_str());
@@ -620,7 +717,13 @@ dtls_quick_connection_dtls_server_test (bool useIpv6)
       // CONNECTED state with the feature we are testing.
       if (answerer_dtls_connection_state.getValue() == DtlsConnectionState::NEW) {
         dtls_connection_started_answerer = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        async_deliver = std::make_shared<std::thread>(send_pending_candidates, webRtcEpOfferer, answerer_candidates, useIpv6);
+        // Use the weak pointer: the guard may reset webRtcEpOfferer while this
+        // handler runs. Also, only once: replacing a joinable thread terminates.
+        std::shared_ptr <WebRtcEndpointImpl> offerer = weakOfferer.lock ();
+
+        if (offerer && !async_deliver) {
+          async_deliver = std::make_shared<std::thread>(send_pending_candidates, offerer, answerer_candidates, useIpv6);
+        }
 //        std::this_thread::sleep_for(std::chrono::milliseconds(50));
 //        std::for_each (answerer_candidates.begin(), answerer_candidates.end(), [webRtcEpAnswerer, useIpv6](const OnIceCandidate event) {exchange_candidate (event, webRtcEpAnswerer, useIpv6); });
       } else if (answerer_dtls_connection_state.getValue() == DtlsConnectionState::CONNECTED) {
@@ -649,7 +752,7 @@ dtls_quick_connection_dtls_server_test (bool useIpv6)
   webRtcEpOfferer->gatherCandidates ();
   webRtcEpAnswerer->gatherCandidates ();
 
-  if (!cv.wait_for (lck, std::chrono::seconds (40000*TIMEOUT), [&] () {
+  if (!cv.wait_for (lck, std::chrono::seconds (DTLS_TIMEOUT), [&] () {
     return ((offerer_dtls_connection_state.getValue() == DtlsConnectionState::CONNECTED) && (answerer_dtls_connection_state.getValue() == DtlsConnectionState::CONNECTED));
   }) ) {
     BOOST_ERROR ("Timeout waiting for ICE state change");
@@ -704,6 +807,7 @@ stun_turn_properties ()
   std::string turnUrl ("user0:pass0@10.0.0.2:3456");
 
   std::shared_ptr <WebRtcEndpointImpl> webRtcEp  = createWebrtc();
+  ReleaseGuard guard {&webRtcEp};
 
   webRtcEp->setStunServerAddress (stunServerAddress);
   std::string stunServerAddressRet = webRtcEp->getStunServerAddress ();
@@ -731,6 +835,13 @@ media_state_changes (bool useIpv6)
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
   std::shared_ptr <MediaElementImpl> src = createTestSrc();
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
+  // The source is connected to the offerer, so it has to be released first.
+  ScopeExit srcGuard ([&] () {
+    if (src) {
+      releaseTestSrc (src);
+    }
+  });
 
   src->connect (webRtcEpOfferer);
 
@@ -884,6 +995,7 @@ connection_state_changes (bool useIpv6)
 {
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
 
   connectWebrtcEndpoints (webRtcEpOfferer, webRtcEpAnswerer, useIpv6);
 
@@ -910,6 +1022,7 @@ check_webrtc_stats (bool useIpv6)
   std::map <std::string, std::shared_ptr<Stats>> stats;
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpOfferer = createWebrtc();
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer = createWebrtc();
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
   std::shared_ptr<MediaPipelineImpl> pipeline;
 
   connectWebrtcEndpoints (webRtcEpOfferer, webRtcEpAnswerer, useIpv6);
@@ -973,6 +1086,8 @@ check_exchange_candidates_on_sdp ()
   std::condition_variable cv_answer_gathered;
   std::mutex mtx;
   std::unique_lock<std::mutex> lck (mtx);
+
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
 
   webRtcEpOfferer->signalIceGatheringDone.connect ([&] (
   IceGatheringDone event) {
@@ -1050,6 +1165,7 @@ static void
 check_codec_sdp ()
 {
   std::shared_ptr <WebRtcEndpointImpl> webRtcEp = createWebrtc();
+  ReleaseGuard guard {&webRtcEp};
 
   std::string offer ("v=0\r\n"
                      "o=- 5403198809162161286 2 IN IP4 127.0.0.1\r\n"
@@ -1147,6 +1263,8 @@ check_data_channel ()
   std::mutex mtx;
   std::unique_lock<std::mutex> lck (mtx);
   int chanId = -1;
+
+  ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
 
   connectWebrtcEndpoints (webRtcEpOfferer, webRtcEpAnswerer, false);
 
