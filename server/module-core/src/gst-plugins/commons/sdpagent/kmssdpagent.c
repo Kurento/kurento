@@ -1680,6 +1680,12 @@ intersect_session_attr (const GstSDPAttribute * attr, gpointer user_data)
     return TRUE;
   }
 
+  if (g_strcmp0 (attr->key, "ice-lite") == 0) {
+    /* Kurento is always a full ICE agent: never echo the remote's ice-lite
+     * (RFC 8445 section 3, a=ice-lite is a property of the sender) */
+    return TRUE;
+  }
+
   /* Check that this attribute is not already in the message */
 
   len = gst_sdp_message_attributes_len (answer);

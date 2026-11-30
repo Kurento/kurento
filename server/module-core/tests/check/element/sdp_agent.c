@@ -5716,6 +5716,85 @@ GST_START_TEST (sdp_agent_renegotiation_chrome)
 
 GST_END_TEST;
 
+
+static gboolean
+sdp_has_ice_lite (const GstSDPMessage * sdp)
+{
+  guint i, len;
+
+  len = gst_sdp_message_attributes_len (sdp);
+  for (i = 0; i < len; i++) {
+    if (g_strcmp0 (gst_sdp_message_get_attribute (sdp, i)->key,
+            "ice-lite") == 0) {
+      return TRUE;
+    }
+  }
+
+  len = gst_sdp_message_medias_len (sdp);
+  for (i = 0; i < len; i++) {
+    const GstSDPMedia *media = gst_sdp_message_get_media (sdp, i);
+    guint j, alen = gst_sdp_media_attributes_len (media);
+
+    for (j = 0; j < alen; j++) {
+      if (g_strcmp0 (gst_sdp_media_get_attribute (media, j)->key,
+              "ice-lite") == 0) {
+        return TRUE;
+      }
+    }
+  }
+
+  return FALSE;
+}
+
+/* A full ICE agent must never announce a=ice-lite in its answer, even if the
+ * offer has it (at session level or, incorrectly, at media level). */
+GST_START_TEST (sdp_agent_answer_no_ice_lite)
+{
+  KmsSdpAgent *agent;
+  GstSDPMessage *offer, *answer;
+  GError *err = NULL;
+  KmsSdpAgentCallbacks cb = { 0 };
+  gchar *sdp_str, *tmp = NULL;
+  GString *str;
+
+  /* Offer from Chrome plus a=ice-lite at session and at media level */
+  str = g_string_new (sdp_chrome_offer);
+  g_string_replace (str, "a=msid-semantic: WMS *\r\n",
+      "a=ice-lite\r\na=msid-semantic: WMS *\r\n", 1);
+  g_string_replace (str, "a=rtcp-mux\r\n", "a=rtcp-mux\r\na=ice-lite\r\n", 1);
+  sdp_str = g_string_free (str, FALSE);
+
+  fail_unless (gst_sdp_message_new (&offer) == GST_SDP_OK);
+  fail_unless (gst_sdp_message_parse_buffer ((const guint8 *) sdp_str, -1,
+          offer) == GST_SDP_OK);
+  g_free (sdp_str);
+  fail_unless (sdp_has_ice_lite (offer));
+
+  agent = kms_sdp_agent_new ();
+  fail_if (agent == NULL);
+
+  cb.on_handler_required = chrome_on_handler_required;
+  kms_sdp_agent_set_callbacks (agent, &cb, NULL, NULL);
+
+  fail_if (!kms_sdp_agent_set_remote_description (agent, offer, &err));
+  answer = kms_sdp_agent_create_answer (agent, &err);
+  fail_if (err != NULL);
+  fail_if (answer == NULL);
+
+  GST_DEBUG ("Answer:\n%s", (tmp = gst_sdp_message_as_text (answer)));
+  g_free (tmp);
+
+  fail_if (sdp_has_ice_lite (answer), "Answer must not contain a=ice-lite");
+  /* Other session attributes are still intersected */
+  fail_if (gst_sdp_message_get_attribute_val (answer, "msid-semantic") == NULL);
+
+  /* The agent owns the remote description (offer) */
+  gst_sdp_message_free (answer);
+  g_object_unref (agent);
+}
+
+GST_END_TEST;
+
 static Suite *
 sdp_agent_suite (void)
 {
@@ -5765,6 +5844,7 @@ sdp_agent_suite (void)
   tcase_add_test (tc_chain, sdp_agent_groups);
 
   tcase_add_test (tc_chain, sdp_agent_renegotiation_chrome);
+  tcase_add_test (tc_chain, sdp_agent_answer_no_ice_lite);
 
   return s;
 }
