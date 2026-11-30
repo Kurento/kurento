@@ -534,9 +534,19 @@ check_last_request_time (GstPad * pad)
   }
 
   clock = gst_element_get_clock (element);
+  g_object_unref (element);
+
+  if (clock == NULL) {
+    /* Without clock there is no time reference to rate-limit the requests.
+     * Dropping a keyframe request could leave the receiver without video
+     * until the next one, so let it pass; the limit applies again as soon as
+     * the element has a clock. */
+    GST_DEBUG_OBJECT (pad, "No clock yet, not limiting keyframe requests");
+    return TRUE;
+  }
+
   now = gst_clock_get_time (clock);
   g_object_unref (clock);
-  g_object_unref (element);
 
   GST_OBJECT_LOCK (pad);
 
