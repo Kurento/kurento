@@ -932,22 +932,11 @@ appsink_eos_cb (GstAppSink * appsink, gpointer user_data)
 {
   GstAppSrc *appsrc = GST_APP_SRC (user_data);
   GstFlowReturn ret;
-  GstPad *pad;
 
   GST_DEBUG_OBJECT (appsink, "Send EOS event to main pipeline (via %s)",
       GST_ELEMENT_NAME (appsrc));
   ret = gst_app_src_end_of_stream (appsrc);
   GST_DEBUG_OBJECT (appsink, "Send EOS return: %s", gst_flow_get_name (ret));
-
-  pad = gst_element_get_static_pad (GST_ELEMENT (appsrc), "src");
-  if (pad != NULL) {
-    GST_INFO_OBJECT (pad, "Send flush events");
-
-    gst_pad_send_event (pad, gst_event_new_flush_start ());
-    gst_pad_send_event (pad, gst_event_new_flush_stop (FALSE));
-
-    g_object_unref (pad);
-  }
 }
 
 static GstPadProbeReturn

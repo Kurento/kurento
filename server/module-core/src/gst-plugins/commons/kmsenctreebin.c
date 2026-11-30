@@ -66,6 +66,12 @@ struct _KmsEncTreeBinPrivate
 
   gint max_bitrate;
   gint min_bitrate;
+
+  /* EOS went through the encoder: it has been drained and, if a new stream
+   * arrives, it has to be reset before encoding it */
+  gint eos_seen;
+  /* The encoder is being reset: its flush events do not leave the tree bin */
+  gboolean resetting;
 };
 
 static const gchar *
@@ -452,6 +458,16 @@ bitrate_callback (RembEventManager * remb_manager, guint bitrate,
 }
 
 static GstPadProbeReturn
+enc_src_flush_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  KmsEncTreeBin *self = data;
+
+  /* Only set while the encoder is reset from its own sink pad (same
+   * thread), so there is no race */
+  return self->priv->resetting ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn
 tag_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
 {
   GstEvent *event = gst_pad_probe_info_get_event (info);
@@ -467,6 +483,38 @@ tag_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
       self->priv->tag_bitrate = bitrate;
       kms_enc_tree_bin_set_target_bitrate (self);
     }
+  }
+
+  return GST_PAD_PROBE_OK;
+}
+
+/*
+ * An encoder that received EOS has drained its frames and, for some of them
+ * (x264enc: the lookahead thread is stopped), cannot encode any more. When
+ * the same stream is played again (a PlayerEndpoint after stop and play) the
+ * caps are the same, so nothing makes the encoder to be configured again.
+ * When a new stream starts after an EOS, the encoder is reset with a flush
+ * that is sent to its sink pad, and its src pad does not forward it: the
+ * elements that follow have seen the EOS and the new stream-start, which is
+ * all that they need, and a flush there would drop what is in flight.
+ */
+static GstPadProbeReturn
+enc_sink_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  KmsEncTreeBin *self = data;
+  GstEvent *event = gst_pad_probe_info_get_event (info);
+
+  if (GST_EVENT_TYPE (event) == GST_EVENT_EOS) {
+    g_atomic_int_set (&self->priv->eos_seen, TRUE);
+  } else if (GST_EVENT_TYPE (event) == GST_EVENT_STREAM_START
+      && g_atomic_int_compare_and_exchange (&self->priv->eos_seen, TRUE,
+          FALSE)) {
+    GST_DEBUG_OBJECT (self, "New stream after EOS, resetting the encoder");
+
+    self->priv->resetting = TRUE;
+    gst_pad_send_event (pad, gst_event_new_flush_start ());
+    gst_pad_send_event (pad, gst_event_new_flush_stop (FALSE));
+    self->priv->resetting = FALSE;
   }
 
   return GST_PAD_PROBE_OK;
@@ -587,7 +635,7 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
   KmsTreeBin *tree_bin = KMS_TREE_BIN (self);
   GstElement *rate, *convert, *mediator, *output_tee, *capsfilter = NULL;
   GstElement *queue;
-  GstPad *enc_src;
+  GstPad *enc_src, *enc_sink;
 
   kms_enc_tree_bin_create_encoder_for_caps (self, caps, codec_configs);
 
@@ -609,7 +657,14 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
       bitrate_callback, self, NULL);
   gst_pad_add_probe (enc_src, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
       tag_event_probe, self, NULL);
+  gst_pad_add_probe (enc_src, GST_PAD_PROBE_TYPE_EVENT_FLUSH,
+      enc_src_flush_probe, self, NULL);
   g_object_unref (enc_src);
+
+  enc_sink = gst_element_get_static_pad (self->priv->enc, "sink");
+  gst_pad_add_probe (enc_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+      enc_sink_event_probe, self, NULL);
+  g_object_unref (enc_sink);
 
   rate = kms_utils_create_rate_for_caps (caps, GST_DEFAULT_NAME);
   convert = kms_utils_create_convert_for_caps (caps, GST_DEFAULT_NAME);
@@ -630,8 +685,6 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
     gst_element_sync_state_with_parent (rate);
   }
   if (self->priv->enc_type == X265) {
-    GstPad *enc_sink;
-
     self->priv->parser =
         kms_utils_element_factory_make ("h265parse", GST_DEFAULT_NAME);
 

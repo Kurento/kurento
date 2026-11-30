@@ -1470,6 +1470,194 @@ GST_START_TEST (two_sinks_two_srcs_test)
 }
 
 GST_END_TEST
+#define REPLAY_WIDTH 320
+#define REPLAY_HEIGHT 240
+#define REPLAY_FRAMES 30
+
+typedef struct _ReplayData
+{
+  GMutex mutex;
+  GCond cond;
+  guint buffers;
+  guint eos;
+} ReplayData;
+
+static void
+replay_handoff_cb (GstElement * sink, GstBuffer * buffer, GstPad * pad,
+    ReplayData * data)
+{
+  g_mutex_lock (&data->mutex);
+  data->buffers++;
+  g_mutex_unlock (&data->mutex);
+}
+
+static GstPadProbeReturn
+replay_eos_probe_cb (GstPad * pad, GstPadProbeInfo * info, ReplayData * data)
+{
+  if (GST_EVENT_TYPE (GST_PAD_PROBE_INFO_EVENT (info)) == GST_EVENT_EOS) {
+    g_mutex_lock (&data->mutex);
+    data->eos++;
+    g_cond_broadcast (&data->cond);
+    g_mutex_unlock (&data->mutex);
+  }
+
+  return GST_PAD_PROBE_OK;
+}
+
+/* Plays a stream like a PlayerEndpoint does: a new appsrc linked to the
+ * agnosticbin, frames, and EOS. Returns the number of encoded buffers that
+ * reached the sink. */
+static guint
+replay_play_stream (GstElement * agnosticbin, ReplayData * data, guint round)
+{
+  GstElement *appsrc = gst_element_factory_make ("appsrc", NULL);
+  GstCaps *caps;
+  gint64 end_time;
+  guint i, buffers;
+
+  caps = gst_caps_new_simple ("video/x-raw", "format", G_TYPE_STRING, "I420",
+      "width", G_TYPE_INT, REPLAY_WIDTH, "height", G_TYPE_INT, REPLAY_HEIGHT,
+      "framerate", GST_TYPE_FRACTION, 25, 1, NULL);
+  g_object_set (appsrc, "caps", caps, "format", GST_FORMAT_TIME, NULL);
+  gst_caps_unref (caps);
+
+  gst_bin_add (GST_BIN (pipeline), appsrc);
+  fail_unless (gst_element_link (appsrc, agnosticbin));
+  gst_element_sync_state_with_parent (appsrc);
+
+  g_mutex_lock (&data->mutex);
+  data->buffers = 0;
+  g_mutex_unlock (&data->mutex);
+
+  for (i = 0; i < REPLAY_FRAMES; i++) {
+    gsize size = REPLAY_WIDTH * REPLAY_HEIGHT * 3 / 2;
+    GstBuffer *buffer = gst_buffer_new_allocate (NULL, size, NULL);
+    GstFlowReturn ret;
+
+    gst_buffer_memset (buffer, 0, (i * 8) & 0xff, size);
+    /* The time goes on between the plays, as the running time of a player
+     * does */
+    GST_BUFFER_PTS (buffer) = GST_BUFFER_DTS (buffer) =
+        (round - 1) * 5 * GST_SECOND + gst_util_uint64_scale (i, GST_SECOND,
+        25);
+    GST_BUFFER_DURATION (buffer) = GST_SECOND / 25;
+    g_signal_emit_by_name (appsrc, "push-buffer", buffer, &ret);
+    gst_buffer_unref (buffer);
+    fail_unless (ret == GST_FLOW_OK, "Round %u, frame %u: %s", round, i,
+        gst_flow_get_name (ret));
+    /* Not faster than the real time by much: the queue in front of the
+     * encoder is leaky */
+    g_usleep (10 * 1000);
+  }
+
+  {
+    GstFlowReturn ret;
+
+    g_signal_emit_by_name (appsrc, "end-of-stream", &ret);
+  }
+
+  /* The EOS has to reach the sink: the last pushed frames are not lost and
+   * the encoder has drained */
+  g_mutex_lock (&data->mutex);
+  end_time = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+  while (data->eos < round) {
+    if (!g_cond_wait_until (&data->cond, &data->mutex, end_time)) {
+      break;
+    }
+  }
+  fail_unless (data->eos == round, "EOS %u not received by the sink", round);
+  buffers = data->buffers;
+  g_mutex_unlock (&data->mutex);
+
+  /* As the PlayerEndpoint does when it is stopped: the appsrc goes away
+   * while the agnosticbin stays */
+  gst_element_set_state (appsrc, GST_STATE_NULL);
+  gst_element_unlink (appsrc, agnosticbin);
+  gst_bin_remove (GST_BIN (pipeline), appsrc);
+
+  return buffers;
+}
+
+static const struct
+{
+  const gchar *encoder;
+  const gchar *caps;
+} replay_encoders[] = {
+  {"x264enc", "video/x-h264, stream-format=avc, alignment=au"},
+  {"vp8enc", "video/x-vp8"},
+};
+
+/* Playing again a stream with the same caps after an EOS has to work: the
+ * encoder that has seen the EOS has to be reset (x264enc fails with "lookahead
+ * thread is already stopped" otherwise) */
+GST_START_TEST (replay_after_eos_transcoding_test)
+{
+  GstElement *agnosticbin = gst_element_factory_make ("agnosticbin3", NULL);
+  GstElement *sink = gst_element_factory_make ("fakesink", NULL);
+  GstElement *encoder =
+      gst_element_factory_make (replay_encoders[__i__].encoder, NULL);
+  GstCaps *filter;
+  GstPad *sinkpad;
+  ReplayData data;
+  GstBus *bus;
+  GstMessage *msg;
+  guint first, second;
+
+  if (encoder == NULL) {
+    GST_WARNING ("%s not available, skipping", replay_encoders[__i__].encoder);
+    return;
+  }
+  gst_object_unref (encoder);
+
+  g_mutex_init (&data.mutex);
+  g_cond_init (&data.cond);
+  data.buffers = 0;
+  data.eos = 0;
+
+  pipeline = gst_pipeline_new (__FUNCTION__);
+  g_object_set (sink, "async", FALSE, "sync", FALSE, "signal-handoffs", TRUE,
+      NULL);
+  g_signal_connect (sink, "handoff", G_CALLBACK (replay_handoff_cb), &data);
+  sinkpad = gst_element_get_static_pad (sink, "sink");
+  gst_pad_add_probe (sinkpad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+      (GstPadProbeCallback) replay_eos_probe_cb, &data, NULL);
+  g_object_unref (sinkpad);
+
+  gst_bin_add_many (GST_BIN (pipeline), agnosticbin, sink, NULL);
+  filter = gst_caps_from_string (replay_encoders[__i__].caps);
+  fail_unless (gst_element_link_pads_filtered (agnosticbin, "src_%u", sink,
+          "sink", filter));
+  gst_caps_unref (filter);
+
+  gst_element_set_state (pipeline, GST_STATE_PLAYING);
+
+  first = replay_play_stream (agnosticbin, &data, 1);
+  second = replay_play_stream (agnosticbin, &data, 2);
+
+  GST_INFO ("Encoded buffers: first %u, second %u", first, second);
+
+  /* The encoder errors are posted on the bus */
+  bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
+  msg = gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR);
+  if (msg != NULL) {
+    GError *err = NULL;
+
+    gst_message_parse_error (msg, &err, NULL);
+    fail ("Error on the bus: %s", err->message);
+  }
+  g_object_unref (bus);
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  g_object_unref (pipeline);
+  g_mutex_clear (&data.mutex);
+  g_cond_clear (&data.cond);
+
+  fail_unless (first >= REPLAY_FRAMES / 2, "First stream: %u buffers", first);
+  fail_unless (second >= REPLAY_FRAMES / 2, "Second stream: %u buffers",
+      second);
+}
+
+GST_END_TEST
 /*
  * End of test cases
  */
@@ -1500,6 +1688,8 @@ agnosticbin3_suite (void)
   tcase_add_test (tc_chain, two_sinks_one_src_test);
   tcase_add_test (tc_chain, two_sinks_two_srcs_test);
   tcase_add_test (tc_chain, connect_two_sources_three_sinks);
+  tcase_add_loop_test (tc_chain, replay_after_eos_transcoding_test, 0,
+      G_N_ELEMENTS (replay_encoders));
 
   return s;
 }
