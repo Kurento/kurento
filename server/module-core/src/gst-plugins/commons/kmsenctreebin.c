@@ -678,8 +678,9 @@ kms_enc_tree_bin_configure (KmsEncTreeBin * self, const GstCaps * caps,
   g_object_unref (enc_src);
 
   enc_sink = gst_element_get_static_pad (self->priv->enc, "sink");
-  gst_pad_add_probe (enc_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-      enc_sink_event_probe, self, NULL);
+  /* EVENT_DOWNSTREAM does not include the flush events */
+  gst_pad_add_probe (enc_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+      GST_PAD_PROBE_TYPE_EVENT_FLUSH, enc_sink_event_probe, self, NULL);
   g_object_unref (enc_sink);
 
   rate = kms_utils_create_rate_for_caps (caps, GST_DEFAULT_NAME);

@@ -1480,6 +1480,7 @@ typedef struct _ReplayData
   GCond cond;
   guint buffers;
   guint eos;
+  guint flush_starts;
 } ReplayData;
 
 static void
@@ -1489,6 +1490,20 @@ replay_handoff_cb (GstElement * sink, GstBuffer * buffer, GstPad * pad,
   g_mutex_lock (&data->mutex);
   data->buffers++;
   g_mutex_unlock (&data->mutex);
+}
+
+static GstPadProbeReturn
+replay_flush_probe_cb (GstPad * pad, GstPadProbeInfo * info, ReplayData * data)
+{
+  /* Counted on the FLUSH_START: it is the first event of every flush */
+  if (GST_EVENT_TYPE (GST_PAD_PROBE_INFO_EVENT (info)) ==
+      GST_EVENT_FLUSH_START) {
+    g_mutex_lock (&data->mutex);
+    data->flush_starts++;
+    g_mutex_unlock (&data->mutex);
+  }
+
+  return GST_PAD_PROBE_OK;
 }
 
 static GstPadProbeReturn
@@ -1506,9 +1521,12 @@ replay_eos_probe_cb (GstPad * pad, GstPadProbeInfo * info, ReplayData * data)
 
 /* Plays a stream like a PlayerEndpoint does: a new appsrc linked to the
  * agnosticbin, frames, and EOS. Returns the number of encoded buffers that
- * reached the sink. */
+ * reached the sink. With a not NULL encoder name, a real flush (as the one of
+ * a seek) is sent after the EOS, and the FLUSH_STOP events that reach the sink
+ * pad of that encoder are counted. */
 static guint
-replay_play_stream (GstElement * agnosticbin, ReplayData * data, guint round)
+replay_play_stream (GstElement * agnosticbin, ReplayData * data, guint round,
+    const gchar * flush_encoder)
 {
   GstElement *appsrc = gst_element_factory_make ("appsrc", NULL);
   GstCaps *caps;
@@ -1569,6 +1587,55 @@ replay_play_stream (GstElement * agnosticbin, ReplayData * data, guint round)
   buffers = data->buffers;
   g_mutex_unlock (&data->mutex);
 
+  if (flush_encoder != NULL) {
+    GstIterator *it = gst_bin_iterate_recurse (GST_BIN (agnosticbin));
+    GValue item = G_VALUE_INIT;
+    GstElement *enc = NULL;
+    GstPad *srcpad;
+    gboolean done = FALSE;
+
+    while (!done) {
+      switch (gst_iterator_next (it, &item)) {
+        case GST_ITERATOR_OK:{
+          GstElement *e = g_value_get_object (&item);
+
+          GstElementFactory *f = gst_element_get_factory (e);
+
+          if (f != NULL && g_strcmp0 (GST_OBJECT_NAME (f),
+                  flush_encoder) == 0) {
+            enc = gst_object_ref (e);
+            done = TRUE;
+          }
+          g_value_reset (&item);
+          break;
+        }
+        case GST_ITERATOR_RESYNC:
+          gst_iterator_resync (it);
+          break;
+        default:
+          done = TRUE;
+          break;
+      }
+    }
+    g_value_unset (&item);
+    gst_iterator_free (it);
+    fail_unless (enc != NULL, "Encoder %s not found", flush_encoder);
+
+    {
+      GstPad *encsink = gst_element_get_static_pad (enc, "sink");
+
+      gst_pad_add_probe (encsink, GST_PAD_PROBE_TYPE_EVENT_FLUSH,
+          (GstPadProbeCallback) replay_flush_probe_cb, data, NULL);
+      gst_object_unref (encsink);
+    }
+    gst_object_unref (enc);
+
+    srcpad = gst_element_get_static_pad (appsrc, "src");
+    fail_unless (gst_pad_push_event (srcpad, gst_event_new_flush_start ()));
+    fail_unless (gst_pad_push_event (srcpad, gst_event_new_flush_stop (TRUE)));
+    gst_object_unref (srcpad);
+  }
+
   /* As the PlayerEndpoint does when it is stopped: the appsrc goes away
    * while the agnosticbin stays */
   gst_element_set_state (appsrc, GST_STATE_NULL);
@@ -1590,12 +1657,13 @@ static const struct
 /* Playing again a stream with the same caps after an EOS has to work: the
  * encoder that has seen the EOS has to be reset (x264enc fails with "lookahead
  * thread is already stopped" otherwise) */
-GST_START_TEST (replay_after_eos_transcoding_test)
+static void
+replay_after_eos_test (guint idx, gboolean real_flush)
 {
   GstElement *agnosticbin = gst_element_factory_make ("agnosticbin3", NULL);
   GstElement *sink = gst_element_factory_make ("fakesink", NULL);
   GstElement *encoder =
-      gst_element_factory_make (replay_encoders[__i__].encoder, NULL);
+      gst_element_factory_make (replay_encoders[idx].encoder, NULL);
   GstCaps *filter;
   GstPad *sinkpad;
   ReplayData data;
@@ -1604,7 +1672,7 @@ GST_START_TEST (replay_after_eos_transcoding_test)
   guint first, second;
 
   if (encoder == NULL) {
-    GST_WARNING ("%s not available, skipping", replay_encoders[__i__].encoder);
+    GST_WARNING ("%s not available, skipping", replay_encoders[idx].encoder);
     return;
   }
   gst_object_unref (encoder);
@@ -1612,7 +1680,7 @@ GST_START_TEST (replay_after_eos_transcoding_test)
   /* The enctreebin takes the first encoder that can produce the caps (it
    * prefers openh264enc): the test has to exercise the encoder it names */
   {
-    GstCaps *out_caps = gst_caps_from_string (replay_encoders[__i__].caps);
+    GstCaps *out_caps = gst_caps_from_string (replay_encoders[idx].caps);
     GList *l, *list = gst_element_factory_list_get_elements
         (GST_ELEMENT_FACTORY_TYPE_VIDEO_ENCODER, GST_RANK_NONE);
     gboolean other = FALSE;
@@ -1620,7 +1688,7 @@ GST_START_TEST (replay_after_eos_transcoding_test)
     for (l = list; l != NULL; l = l->next) {
       GstElementFactory *f = GST_ELEMENT_FACTORY (l->data);
 
-      if (g_strcmp0 (GST_OBJECT_NAME (f), replay_encoders[__i__].encoder) != 0
+      if (g_strcmp0 (GST_OBJECT_NAME (f), replay_encoders[idx].encoder) != 0
           && gst_element_factory_can_src_any_caps (f, out_caps)) {
         other = TRUE;
         GST_WARNING ("%s could be chosen instead", GST_OBJECT_NAME (f));
@@ -1638,6 +1706,7 @@ GST_START_TEST (replay_after_eos_transcoding_test)
   g_cond_init (&data.cond);
   data.buffers = 0;
   data.eos = 0;
+  data.flush_starts = 0;
 
   pipeline = gst_pipeline_new (__FUNCTION__);
   g_object_set (sink, "async", FALSE, "sync", FALSE, "signal-handoffs", TRUE,
@@ -1649,15 +1718,16 @@ GST_START_TEST (replay_after_eos_transcoding_test)
   g_object_unref (sinkpad);
 
   gst_bin_add_many (GST_BIN (pipeline), agnosticbin, sink, NULL);
-  filter = gst_caps_from_string (replay_encoders[__i__].caps);
+  filter = gst_caps_from_string (replay_encoders[idx].caps);
   fail_unless (gst_element_link_pads_filtered (agnosticbin, "src_%u", sink,
           "sink", filter));
   gst_caps_unref (filter);
 
   gst_element_set_state (pipeline, GST_STATE_PLAYING);
 
-  first = replay_play_stream (agnosticbin, &data, 1);
-  second = replay_play_stream (agnosticbin, &data, 2);
+  first = replay_play_stream (agnosticbin, &data, 1,
+      real_flush ? replay_encoders[idx].encoder : NULL);
+  second = replay_play_stream (agnosticbin, &data, 2, NULL);
 
   GST_INFO ("Encoded buffers: first %u, second %u", first, second);
 
@@ -1674,12 +1744,30 @@ GST_START_TEST (replay_after_eos_transcoding_test)
 
   gst_element_set_state (pipeline, GST_STATE_NULL);
   g_object_unref (pipeline);
-  g_mutex_clear (&data.mutex);
-  g_cond_clear (&data.cond);
 
   fail_unless (first >= REPLAY_FRAMES / 2, "First stream: %u buffers", first);
   fail_unless (second >= REPLAY_FRAMES / 2, "Second stream: %u buffers",
       second);
+  if (real_flush) {
+    /* The flush cleared the EOS state of the encoder, so the new stream does
+     * not reset it again: the only flush is the real one */
+    fail_unless (data.flush_starts == 1, "%u FLUSH_START events in the encoder",
+        data.flush_starts);
+  }
+  g_mutex_clear (&data.mutex);
+  g_cond_clear (&data.cond);
+}
+
+GST_START_TEST (replay_after_eos_transcoding_test)
+{
+  replay_after_eos_test (__i__, FALSE);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (replay_after_eos_flush_transcoding_test)
+{
+  replay_after_eos_test (__i__, TRUE);
 }
 
 GST_END_TEST
@@ -1714,6 +1802,8 @@ agnosticbin3_suite (void)
   tcase_add_test (tc_chain, two_sinks_two_srcs_test);
   tcase_add_test (tc_chain, connect_two_sources_three_sinks);
   tcase_add_loop_test (tc_chain, replay_after_eos_transcoding_test, 0,
+      G_N_ELEMENTS (replay_encoders));
+  tcase_add_loop_test (tc_chain, replay_after_eos_flush_transcoding_test, 0,
       G_N_ELEMENTS (replay_encoders));
 
   return s;
