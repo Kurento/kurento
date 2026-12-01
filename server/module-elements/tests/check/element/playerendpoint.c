@@ -1100,7 +1100,6 @@ bframes_play_seek (const gchar * src_path, KmsRecordingProfile profile,
   gchar *uri, *padname = NULL;
   guint watch_id;
   GstDebugLevel prev_threshold;
-  GstCheckLogFilter *log_filter;
 
   play.seek_position = seek_position;
   play.seek_after = seek_after;
@@ -1140,14 +1139,6 @@ bframes_play_seek (const gchar * src_path, KmsRecordingProfile profile,
 
   play.out.pipeline = play.pipeline;
   play.out_audio.pipeline = play.pipeline;
-  /* At the EOS the player flushes the src pad of its appsrc from another
-   * thread (appsink_eos_cb), which may make GStreamer complain about "Got data
-   * flow before segment event". It is a known race of the player that this
-   * test does not check, so do not let gstcheck turn that message (and only
-   * that one) into a failure. */
-  log_filter = gst_check_add_log_filter ("GStreamer", G_LOG_LEVEL_WARNING,
-      g_regex_new ("Got data flow before segment event", 0, 0, NULL), NULL,
-      NULL, NULL);
   g_mutex_lock (&offsets_mutex);
   g_clear_pointer (&captured_offset_preroll, g_free);
   g_clear_pointer (&captured_offset_play, g_free);
@@ -1192,7 +1183,6 @@ bframes_play_seek (const gchar * src_path, KmsRecordingProfile profile,
   }
   g_source_remove (watch_id);
   g_main_loop_unref (play.loop);
-  gst_check_remove_log_filter (log_filter);
   gst_debug_remove_log_function (bframes_offsets_log_func);
   gst_debug_set_threshold_for_name ("playerendpoint", prev_threshold);
   g_mutex_lock (&offsets_mutex);
