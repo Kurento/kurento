@@ -18,6 +18,8 @@
 #include <gst/check/gstcheck.h>
 #include <gst/sdp/gstsdpmessage.h>
 #include <webrtcendpoint/kmsicecandidate.h>
+#include <webrtcendpoint/kmsiceniceagent.h>
+#include <webrtcendpoint/kmswebrtcsession.h>
 
 #include <commons/kmselementpadtype.h>
 #include <commons/kmsutils.h>
@@ -2775,6 +2777,137 @@ GST_START_TEST (set_external_ipv6_test)
 }
 GST_END_TEST
 
+static GstElement *
+create_video_webrtcendpoint (void)
+{
+  GArray *video_codecs_array;
+  gchar *video_codecs[] = { "VP8/90000", NULL };
+  GstElement *webrtcendpoint =
+      gst_element_factory_make ("webrtcendpoint", NULL);
+
+  video_codecs_array = create_codecs_array (video_codecs);
+  g_object_set (webrtcendpoint, "num-audio-medias", 0, "num-video-medias", 1,
+      "video-codecs", g_array_ref (video_codecs_array), NULL);
+  g_array_unref (video_codecs_array);
+
+  return webrtcendpoint;
+}
+
+/* Reads the "controlling-mode" of the libnice agent owned by a session */
+static gboolean
+session_ice_controlling_mode (GstElement * webrtcendpoint,
+    const gchar * sess_id)
+{
+  KmsSdpSession *sdp_sess = kms_base_sdp_endpoint_get_session (
+      KMS_BASE_SDP_ENDPOINT (webrtcendpoint), sess_id);
+  KmsWebrtcSession *sess;
+  gboolean controlling = FALSE;
+
+  fail_unless (sdp_sess != NULL);
+  sess = KMS_WEBRTC_SESSION (sdp_sess);
+  fail_unless (KMS_IS_ICE_NICE_AGENT (sess->agent));
+
+  g_object_get (kms_ice_nice_agent_get_agent (KMS_ICE_NICE_AGENT (sess->agent)),
+      "controlling-mode", &controlling, NULL);
+
+  return controlling;
+}
+
+/* Answers a remote offer and returns the ICE role taken by the endpoint */
+static gboolean
+answerer_ice_controlling_mode (gboolean ice_lite_offer)
+{
+  GstElement *webrtcendpoint = create_video_webrtcendpoint ();
+  GstSDPMessage *offer = NULL, *answer = NULL;
+  gchar *sess_id = NULL;
+  gboolean controlling;
+
+  const gchar *offer_str = "v=0\r\n"
+      "o=- 4115481872190049086 0 IN IP4 0.0.0.0\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=fingerprint:sha-256 34:05:1B:DC:3E:50:C7:45:15:D4:B7:42:31:1C:D9:11:5B:4D:61:CF:DB:47:B7:EC:E0:76:8E:E7:3D:EB:72:92\r\n"
+      "a=ice-options:trickle\r\n"
+      "%s"
+      "m=video 9 UDP/TLS/RTP/SAVPF 120\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=sendrecv\r\n"
+      "a=ice-pwd:ba52db4f140d7f0272f0b5329ef95aa2\r\n"
+      "a=ice-ufrag:66d7677a\r\n"
+      "a=mid:video0\r\n"
+      "a=rtcp-mux\r\n"
+      "a=rtpmap:120 VP8/90000\r\n"
+      "a=setup:actpass\r\n";
+  gchar *offer_txt =
+      g_strdup_printf (offer_str, ice_lite_offer ? "a=ice-lite\r\n" : "");
+
+  fail_unless (gst_sdp_message_new (&offer) == GST_SDP_OK);
+  fail_unless (gst_sdp_message_parse_buffer ((const guint8 *) offer_txt, -1,
+          offer) == GST_SDP_OK);
+  g_free (offer_txt);
+
+  g_signal_emit_by_name (webrtcendpoint, "create-session", &sess_id);
+  fail_unless (sess_id != NULL);
+  g_signal_emit_by_name (webrtcendpoint, "process-offer", sess_id, offer,
+      &answer);
+  fail_unless (answer != NULL);
+
+  controlling = session_ice_controlling_mode (webrtcendpoint, sess_id);
+
+  gst_sdp_message_free (offer);
+  gst_sdp_message_free (answer);
+  g_object_unref (webrtcendpoint);
+  g_free (sess_id);
+
+  return controlling;
+}
+
+/* A full agent answering a lite agent must be controlling (RFC 8445 6.1.1) */
+GST_START_TEST (answerer_is_ice_controlling_with_ice_lite_offer)
+{
+  fail_unless (answerer_ice_controlling_mode (TRUE));
+}
+GST_END_TEST
+
+/* Regular case: the answerer is controlled */
+GST_START_TEST (answerer_is_ice_controlled_with_full_ice_offer)
+{
+  fail_if (answerer_ice_controlling_mode (FALSE));
+}
+GST_END_TEST
+
+GST_START_TEST (offerer_is_ice_controlling)
+{
+  GstElement *offerer = create_video_webrtcendpoint ();
+  GstElement *answerer = create_video_webrtcendpoint ();
+  GstSDPMessage *offer = NULL, *answer = NULL;
+  gchar *offerer_sess = NULL, *answerer_sess = NULL;
+  gboolean ret = FALSE;
+
+  g_signal_emit_by_name (offerer, "create-session", &offerer_sess);
+  g_signal_emit_by_name (answerer, "create-session", &answerer_sess);
+  fail_unless (offerer_sess != NULL && answerer_sess != NULL);
+
+  g_signal_emit_by_name (offerer, "generate-offer", offerer_sess, &offer);
+  fail_unless (offer != NULL);
+  g_signal_emit_by_name (answerer, "process-offer", answerer_sess, offer,
+      &answer);
+  fail_unless (answer != NULL);
+  g_signal_emit_by_name (offerer, "process-answer", offerer_sess, answer,
+      &ret);
+  fail_unless (ret);
+
+  fail_unless (session_ice_controlling_mode (offerer, offerer_sess));
+  fail_if (session_ice_controlling_mode (answerer, answerer_sess));
+
+  gst_sdp_message_free (offer);
+  g_object_unref (offerer);
+  g_object_unref (answerer);
+  g_free (offerer_sess);
+  g_free (answerer_sess);
+}
+GST_END_TEST
+
 /*
  * End of test cases
  */
@@ -2844,6 +2977,10 @@ webrtcendpoint_test_suite (void)
 
   tcase_add_test (tc_chain, set_external_ipv4_test);
   tcase_add_test (tc_chain, set_external_ipv6_test);
+
+  tcase_add_test (tc_chain, answerer_is_ice_controlling_with_ice_lite_offer);
+  tcase_add_test (tc_chain, answerer_is_ice_controlled_with_full_ice_offer);
+  tcase_add_test (tc_chain, offerer_is_ice_controlling);
   return s;
 }
 

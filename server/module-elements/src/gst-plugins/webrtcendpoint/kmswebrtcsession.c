@@ -1569,6 +1569,22 @@ kms_webrtc_session_configure_connection (KmsWebrtcSession * self,
   return TRUE;
 }
 
+static gboolean
+kms_webrtc_session_remote_is_ice_lite (const GstSDPMessage * sdp)
+{
+  guint i, len = gst_sdp_message_attributes_len (sdp);
+
+  for (i = 0; i < len; i++) {
+    const GstSDPAttribute *attr = gst_sdp_message_get_attribute (sdp, i);
+
+    if (g_strcmp0 (attr->key, "ice-lite") == 0) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 void
 kms_webrtc_session_start_transport_send (KmsWebrtcSession * self,
     gboolean offerer)
@@ -1581,13 +1597,20 @@ kms_webrtc_session_start_transport_send (KmsWebrtcSession * self,
    *  The agent that generated the offer which
    *  started the ICE processing MUST take the controlling role, and the
    *  other MUST take the controlled role.
+   *
+   *  [rfc8445#section-6.1.1]
+   *  If the peer is an ICE-lite agent, the full agent (Kurento) MUST take
+   *  the controlling role, even when it is the answerer: a lite agent never
+   *  sends connectivity checks nor nominates candidates.
    */
   // TODO: This code should be independent of the ice implementation
   if (KMS_IS_ICE_NICE_AGENT (self->agent)) {
     KmsIceNiceAgent *nice_agent = KMS_ICE_NICE_AGENT (self->agent);
+    gboolean controlling = offerer
+        || kms_webrtc_session_remote_is_ice_lite (sdp_sess->remote_sdp);
 
     g_object_set (kms_ice_nice_agent_get_agent (nice_agent), "controlling-mode",
-        offerer, NULL);
+        controlling, NULL);
   }
 
   ufrag =
