@@ -54,10 +54,12 @@ using namespace boost::unit_test;
 static const int TIMEOUT = 5; /* seconds */
 
 /* Bounded wait for the DTLS tests. It must be shorter than the Boost timeout of
- * the test case (15 s, minus what the test spends before waiting): if the wait
- * outlasted it, Boost would abort the test case with SIGALRM, which does not
- * unwind the stack, and the endpoints could not be released. */
+ * the test case (DTLS_TEST_TIMEOUT), leaving room for the setup before the wait
+ * and for draining both endpoints afterwards (up to 3 s each): if the test
+ * outlasted the Boost timeout, Boost would abort it with SIGALRM, which does
+ * not unwind the stack, and the endpoints could not be released. */
 static const int DTLS_TIMEOUT = 12; /* seconds */
+static const int DTLS_TEST_TIMEOUT = 25; /* seconds */
 
 static const std::string CAND_PREFIX = "candidate:";
 
@@ -842,14 +844,16 @@ media_state_changes (bool useIpv6)
   std::shared_ptr <WebRtcEndpointImpl> webRtcEpAnswerer;
   std::shared_ptr <MediaElementImpl> src = createTestSrc();
   ReleaseGuard guard {&webRtcEpOfferer, &webRtcEpAnswerer};
-  webRtcEpOfferer = createWebrtc ();
-  webRtcEpAnswerer = createWebrtc ();
   // The source is connected to the offerer, so it has to be released first.
+  // Declared before creating the endpoints so that it is also released if
+  // one of them fails to be created.
   ScopeExit srcGuard ([&] () {
     if (src) {
       releaseTestSrc (src);
     }
   });
+  webRtcEpOfferer = createWebrtc ();
+  webRtcEpAnswerer = createWebrtc ();
 
   src->connect (webRtcEpOfferer);
 
@@ -1362,13 +1366,13 @@ init_unit_test_suite ( int , char *[] )
   test->add (BOOST_TEST_CASE ( &media_state_changes_ipv4 ), 0, /* timeout */ 15);
   test->add (BOOST_TEST_CASE ( &media_state_changes_ipv6 ), 0, /* timeout */ 15);
 
-  test->add (BOOST_TEST_CASE ( &dtls_connection_state_changes_ipv4 ), 0, /* timeout */ 15);
-  test->add (BOOST_TEST_CASE ( &dtls_connection_state_changes_ipv6 ), 0, /* timeout */ 15);
+  test->add (BOOST_TEST_CASE ( &dtls_connection_state_changes_ipv4 ), 0, /* timeout */ DTLS_TEST_TIMEOUT);
+  test->add (BOOST_TEST_CASE ( &dtls_connection_state_changes_ipv6 ), 0, /* timeout */ DTLS_TEST_TIMEOUT);
   /* These tests depend on GStreamer 1.17+ and feature on https://github.com/naevatec/kms-elements/tree/dtls-connection-state*/
-  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_client_test_ipv4), 0, /* timeout */ 15);
-  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_client_test_ipv6), 0, /* timeout */ 15);
-  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_server_test_ipv4), 0, /* timeout */ 15);
-  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_server_test_ipv6), 0, /* timeout */ 15);
+  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_client_test_ipv4), 0, /* timeout */ DTLS_TEST_TIMEOUT);
+  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_client_test_ipv6), 0, /* timeout */ DTLS_TEST_TIMEOUT);
+  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_server_test_ipv4), 0, /* timeout */ DTLS_TEST_TIMEOUT);
+  test->add (BOOST_TEST_CASE (&dtls_quick_connection_dtls_server_test_ipv6), 0, /* timeout */ DTLS_TEST_TIMEOUT);
 
   test->add (BOOST_TEST_CASE ( &connection_state_changes_ipv4 ),
              0, /* timeout */ 15);
