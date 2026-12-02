@@ -368,7 +368,7 @@ By default, the Docker image runs Kurento Media Server as *root*, as **PID 1** o
        -e KMS_UID=1234 \
        kurento/kurento-media-server:|VERSION_KMS|
 
-Since Kurento 7.4.0, the user is changed with ``setpriv`` instead of ``runuser``, so Kurento is also PID 1 when ``KMS_UID`` is used, and **the resource limits of the container are respected** (see :ref:`faq-docker-ulimit`). Before 7.4.0, setting ``KMS_UID`` made Kurento run as a child process and the soft limit of open files (*nofile*) from Docker was replaced with a different one.
+Since Kurento 7.4.0, the user is changed with ``setpriv`` instead of ``runuser``, so Kurento is also PID 1 when ``KMS_UID`` is used, and **the resource limits of the container are respected**. Before 7.4.0, setting ``KMS_UID`` made Kurento run as a child process and the soft limit of open files (*nofile*) from Docker was replaced with a different one.
 
 To raise the limits of open files, use the tool-specific mechanisms of your container runtime, for example:
 
