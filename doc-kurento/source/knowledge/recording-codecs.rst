@@ -64,6 +64,8 @@ Kurento compares the codec of the incoming media with the codec requested for th
 Some practical notes:
 
 * **PlayerEndpoint** decodes the media by default. To get passthrough when recording a file or stream, create the player with *useEncodedMedia* enabled.
+* When a **PlayerEndpoint** reaches the end of the file, the End Of Stream reaches the RecorderEndpoint (also through filters and HubPorts), and a RecorderEndpoint created with ``stopOnEndOfStream=true`` finalizes its file without needing a call to ``stop()``. Before Kurento 7.4.0 this EOS could be lost.
+* Passthrough is **opt-in**: even if the incoming video is VP9 or H.265, it is only stored as-is in WebM or MP4 respectively when *videoCodec* is set explicitly; with ``DEFAULT``, the previous behavior is kept (transcoding to the default codec of the container).
 * **RtpEndpoint** and **WebRtcEndpoint** deliver the codec that was negotiated in the SDP. To record H.265 without transcoding, the remote peer must send H.265, and the endpoint must have negotiated it.
 * H.265 video is accepted at the recorder in any of its bitstream formats (``hvc1``, ``hev1`` or ``byte-stream``) and it is always written to the file as ``hvc1``, so it is not necessary to take care of that in the sender.
 * If you ask for ``H265`` but the source sends another codec, Kurento transcodes to H.265. This requires the *x265* encoder (part of the GStreamer *bad* plugins set) to be available in the media server.

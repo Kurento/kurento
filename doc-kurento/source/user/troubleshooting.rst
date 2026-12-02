@@ -199,7 +199,7 @@ then KMS is hitting resource limits imposed by the Kernel. The 2 most common rea
 
    Check the running stats of your operating system, to see if the KMS process is being limited to the default 1024 file/device handles (*ulimit*), and increase that number.
 
-   For local installations (:ref:`with apt-get install <installation-local>`), you can edit the file ``/etc/default/kurento-media-server`` to raise either of the *DAEMON_MAX_FILES* and/or *DAEMON_MAX_THREADS* and see if this solves the issue. For other installation methods such as Docker, you will need to use tool-specific mechanisms to change resource limits, like running with ``docker run --ulimit``.
+   For local installations (:ref:`with apt-get install <installation-local>`), you can edit the file ``/etc/default/kurento-media-server`` to raise either of the *DAEMON_MAX_FILES* and/or *DAEMON_MAX_THREADS* and see if this solves the issue. For other installation methods such as Docker, you will need to use tool-specific mechanisms to change resource limits, like running with ``docker run --ulimit`` (see :ref:`faq-docker-ulimit`).
 
    If **systemd** is configured, it might also be applying its own limit on process resources; for example you can check how many threads are being used by Kurento and what is the maximum, with these commands:
 

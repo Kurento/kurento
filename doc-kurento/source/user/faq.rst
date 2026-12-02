@@ -355,6 +355,47 @@ And use your new image "*kurento-media-server-custom*" in place of the original 
 
 
 
+.. _faq-docker-ulimit:
+
+Which user does Kurento run as? How to set resource limits?
+-----------------------------------------------------------
+
+By default, the Docker image runs Kurento Media Server as *root*, as **PID 1** of the container (the entrypoint script replaces itself with the media server, with ``exec``). Overriding the user with ``docker run --user`` is not supported, because the entrypoint script needs to edit files under ``/etc``. Instead, set the environment variable ``KMS_UID`` to run Kurento with the unprivileged *kurento* user, which gets that numeric user and group ID:
+
+.. code-block:: shell
+
+   docker run -d --name kurento --network host \
+       -e KMS_UID=1234 \
+       kurento/kurento-media-server:|VERSION_KMS|
+
+Since Kurento 7.4.0, the user is changed with ``setpriv`` instead of ``runuser``, so Kurento is also PID 1 when ``KMS_UID`` is used, and **the resource limits of the container are respected** (see :ref:`faq-docker-ulimit`). Before 7.4.0, setting ``KMS_UID`` made Kurento run as a child process and the soft limit of open files (*nofile*) from Docker was replaced with a different one.
+
+To raise the limits of open files, use the tool-specific mechanisms of your container runtime, for example:
+
+.. code-block:: shell
+
+   docker run -d --name kurento --network host \
+       --ulimit nofile=65536:65536 \
+       -e KMS_UID=1234 \
+       kurento/kurento-media-server:|VERSION_KMS|
+
+The equivalent Docker Compose file would look like this:
+
+.. code-block:: yaml
+
+   services:
+     kms:
+       image: kurento/kurento-media-server:|VERSION_KMS|
+       network_mode: host
+       environment:
+         KMS_UID: "1234"
+       ulimits:
+         nofile:
+           soft: 65536
+           hard: 65536
+
+
+
 Where are my recordings?
 ------------------------
 

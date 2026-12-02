@@ -238,6 +238,37 @@ Then, configure the path to ``cert+key.pem``:
 
 
 
+.. _configuration-h265:
+
+H.265 in WebRTC
+---------------
+
+The WebRtcEndpoint can negotiate the H.265 (HEVC) video codec. This feature is controlled with the ``enable-h265`` setting. It also allows to record H.265 video without transcoding, if the endpoint is combined with the *videoCodec* option of the RecorderEndpoint (see :doc:`/knowledge/recording-codecs`).
+
+.. warning::
+
+   **Change of default value in Kurento 7.5.0.**
+
+   Up to Kurento 7.4.0, ``enable-h265`` is ``false`` by default, so H.265 must be explicitly enabled. Starting with **Kurento 7.5.0**, the default will be ``true``. If you do not want H.265 in your WebRTC sessions, set ``enable-h265=false`` explicitly; you can do it already, with any version.
+
+.. note::
+
+   H.265 is a patent-protected codec. Enabling it implies that the user or administrator is responsible for any royalties that may be needed to use it. The Kurento team will never be responsible for any unauthorized use of patent-protected codecs.
+
+**Local install**
+
+* Set value ``enable-h265`` to ``true`` or ``false`` in ``/etc/kurento/modules/kurento/WebRtcEndpoint.conf.ini``. For example:
+
+  .. code-block:: ini
+
+     enable-h265=false
+
+**Docker**
+
+* There is no environment variable for this setting. Provide your own ``WebRtcEndpoint.conf.ini`` with the line ``enable-h265=false`` (or ``true``); for more information and examples, check :ref:`faq-docker`.
+
+
+
 Recorder packet loss correction
 -------------------------------
 
