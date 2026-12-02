@@ -34,7 +34,7 @@ Added
 
 * **H.265 recording in MP4 and MKV**. The RecorderEndpoint has a new optional constructor parameter, *videoCodec*, to choose the video codec that is stored in the recording file independently of the container.
 * **Recording without transcoding for other codecs** (`#162 <https://github.com/Kurento/kurento/pull/162>`__, related to `#130 <https://github.com/Kurento/kurento/issues/130>`__). Thanks to *videoCodec*, VP9 can be stored in WebM and H.265 in MP4 without being decoded and encoded again. This is opt-in: the default behavior of the RecorderEndpoint is unchanged, so passthrough is only used when *videoCodec* is explicitly set to the codec of the incoming video. Thanks to **@Yonge2** for reporting the unexpected transcoding.
-* **H.265 over WebRTC**. A WebRtcEndpoint can negotiate and relay H.265 when ``enable-h265=true`` is set in ``WebRtcEndpoint.conf.ini``. Combined with *videoCodec*, WebRTC H.265 video can be recorded without transcoding. See the warning about the future default in `Upcoming changes`_.
+* **Recording WebRTC H.265 without transcoding**. H.265 over WebRTC (available since 7.2 when ``enable-h265=true`` is set in ``WebRtcEndpoint.conf.ini``) can now be combined with *videoCodec* to store the incoming H.265 video in MP4 or MKV without decoding and encoding it again. See the warning about the future default of ``enable-h265`` in `Upcoming changes`_.
 
 .. TODO audiomixer late inputs (pending PR)
 
