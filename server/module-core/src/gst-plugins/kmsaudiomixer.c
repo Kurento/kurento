@@ -84,7 +84,8 @@
  *
  * Gap buffers are measured for that drop check, but they do not take part in
  * the LATE/offset logic. The measurement restarts when an input stops sending
- * for longer than INPUT_TIMING_GRACE or a new stream starts. */
+ * for longer than INPUT_TIMING_GRACE, and the offset is cleared when a new
+ * stream starts or the input is flushed. */
 #define INPUT_TIMING_LATE_THRESHOLD (LATENCY * GST_MSECOND)
 #define INPUT_TIMING_EARLY_THRESHOLD (500 * GST_MSECOND)
 #define INPUT_TIMING_TARGET (20 * GST_MSECOND)
@@ -647,6 +648,10 @@ input_timing_event (GstPad * pad, GstEvent * event,
       break;
     }
     case GST_EVENT_FLUSH_STOP:
+      /* Timestamps after a flush are not related to the ones before, so the
+       * correction is measured again from scratch. Keeping the old offset could
+       * leave a delay below INPUT_TIMING_EARLY_THRESHOLD that is never reduced */
+      gst_pad_set_offset (pad, 0);
       input_timing_reset (timing);
       timing->clamp_logged = FALSE;
       break;

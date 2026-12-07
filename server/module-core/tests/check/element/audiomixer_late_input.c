@@ -53,12 +53,11 @@ typedef struct _TestData
   gint stalled;                 /* the sender is silent, its timestamps do
                                  * not advance */
 
-  /* Written by the streaming thread, read after the pipeline stops */
   gint64 last_audible;          /* monotonic time, microseconds */
-
   gint64 lag_changed_at;        /* monotonic time, microseconds */
-  GMutex lag_lock;              /* protects lag_changed_at and
-                                 * max_silence_after_lag */
+  GMutex lag_lock;              /* protects last_audible, lag_changed_at and
+                                 * max_silence_after_lag while the pipeline
+                                 * runs */
   gint64 max_silence_after_lag; /* longest pause between audible outputs since
                                  * the last lag change, microseconds */
 
@@ -201,8 +200,8 @@ mix_output_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
       data->max_silence_after_lag = MAX (data->max_silence_after_lag,
           now - MAX (data->last_audible, data->lag_changed_at));
     }
-    g_mutex_unlock (&data->lag_lock);
     data->last_audible = now;
+    g_mutex_unlock (&data->lag_lock);
   }
 
   return GST_PAD_PROBE_OK;
@@ -344,6 +343,27 @@ schedule_stall (TestData * data, guint at_ms, guint duration_ms)
 {
   g_timeout_add (at_ms, set_stalled_cb, data);
   g_timeout_add (at_ms + duration_ms, set_stalled_cb, data);
+}
+
+/* The sender returns to on-time timestamps and the input is flushed at the
+ * same time */
+static gboolean
+flush_on_time_cb (gpointer user_data)
+{
+  TestData *data = user_data;
+
+  g_atomic_int_set (&data->lag_ms, 0);
+  fail_unless (gst_element_send_event (data->appsrc,
+          gst_event_new_flush_start ()));
+  fail_unless (gst_element_send_event (data->appsrc,
+          gst_event_new_flush_stop (FALSE)));
+
+  g_mutex_lock (&data->lag_lock);
+  data->max_silence_after_lag = 0;
+  data->lag_changed_at = g_get_monotonic_time ();
+  g_mutex_unlock (&data->lag_lock);
+
+  return G_SOURCE_REMOVE;
 }
 
 static gboolean
@@ -651,6 +671,34 @@ GST_START_TEST (check_input_barely_early_reduces_offset)
 
 GST_END_TEST;
 
+/* A correction below EARLY_THRESHOLD (500 ms) is not reduced when the input
+ * returns on time, since it reads as only slightly early. After a flush the
+ * timestamps start over, so the correction must not survive it */
+GST_START_TEST (check_flush_clears_offset)
+{
+  TestData data = { 0 };
+
+  setup_pipeline (&data, 0);
+  schedule_lag (&data, 1500, 300);
+  g_timeout_add (4500, flush_on_time_cb, &data);
+  run_pipeline (&data, 8000);
+
+  g_print ("max_offset %" GST_STIME_FORMAT ", last_offset %" GST_STIME_FORMAT
+      "\n", GST_STIME_ARGS (data.max_offset),
+      GST_STIME_ARGS (data.last_offset));
+  fail_unless (data.max_offset > 200 * GST_MSECOND,
+      "The lag was never compensated: %" GST_STIME_FORMAT,
+      GST_STIME_ARGS (data.max_offset));
+  fail_unless (data.last_offset == 0,
+      "Compensation survived the flush: %" GST_STIME_FORMAT,
+      GST_STIME_ARGS (data.last_offset));
+  fail_unless (data.last_audible > data.lag_changed_at + 2 * G_USEC_PER_SEC,
+      "Input disappeared from the mix after the flush");
+  assert_audible_at_end (&data);
+}
+
+GST_END_TEST;
+
 static Suite *
 audiomixer_late_input_suite (void)
 {
@@ -670,6 +718,7 @@ audiomixer_late_input_suite (void)
       check_catching_up_after_long_lag_loses_little_audio);
   tcase_add_test (tc_chain, check_partial_catch_up_reduces_offset);
   tcase_add_test (tc_chain, check_input_barely_early_reduces_offset);
+  tcase_add_test (tc_chain, check_flush_clears_offset);
 
   return s;
 }
