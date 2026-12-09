@@ -37,7 +37,7 @@ Added
 
 * **arm64 support** (`#145 <https://github.com/Kurento/kurento/pull/145>`__, `#153 <https://github.com/Kurento/kurento/pull/153>`__, `#158 <https://github.com/Kurento/kurento/pull/158>`__). Kurento can be built for the ``arm64`` architecture: the Debian packages and the Docker images can be generated for arm64, with helper scripts to build everything and create Docker images locally. Thanks to **@josuse-signicat** for this contribution.
 
-.. TODO audiomixer late inputs (pending PR)
+* **Late inputs stay audible in the Composite audio mixer** (`#184 <https://github.com/Kurento/kurento/pull/184>`__). When the timestamps of an audio input of a Composite fall behind the mixer (for example, after a WebRTC sender stops sending for several seconds and resumes), all its audio was silently dropped, and the participant was missing from the mix and from the recording for the rest of the session. The mixer now compensates the delay, and removes the compensation when the input catches up. AlphaBlending, which uses the same mixer, gets the same fix. Thanks to **@tienstringee** for this contribution.
 
 
 
@@ -121,6 +121,7 @@ Thanks
 
 Thanks to everyone who contributed to this release:
 
+* **@tienstringee**, for keeping late inputs audible in the Composite audio mixer (`#184 <https://github.com/Kurento/kurento/pull/184>`__).
 * **@kohenkatz**, for the Docker *setpriv* change that respects ``ulimit`` (`#176 <https://github.com/Kurento/kurento/pull/176>`__).
 * **@swiftsjh02**, for the custom SslContext in the Java client (`#139 <https://github.com/Kurento/kurento/pull/139>`__).
 * **@fab-sgnct**, for the range-checked number parsing (`#150 <https://github.com/Kurento/kurento/pull/150>`__).
