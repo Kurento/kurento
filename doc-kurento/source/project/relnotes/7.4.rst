@@ -14,10 +14,28 @@ To install Kurento Media Server: :doc:`/user/installation`.
 
 
 
+Upcoming changes
+================
+
+.. warning::
+
+   **Kurento 7.5.0 will enable H.265 for WebRTC by default.**
+
+   Since Kurento 7.2, H.265 support in the WebRtcEndpoint is disabled unless the setting ``enable-h265`` is set to ``true`` in ``/etc/kurento/modules/kurento/WebRtcEndpoint.conf.ini``. Starting with **Kurento 7.5.0**, the default value of ``enable-h265`` will be ``true``, so H.265 will be offered and negotiated in WebRTC SDP exchanges unless you opt out.
+
+   If you do not want H.265 in your WebRTC sessions, set ``enable-h265=false`` explicitly (this works with any version since 7.2, where the setting was introduced). See :ref:`configuration-h265` for the details, including the Docker equivalent.
+
+   Note that using H.265 may require paying patent royalties; it is the responsibility of the user or administrator to obtain any license that may be needed.
+
+
+
 Added
 =====
 
-* **H.265 recording in MP4 and MKV**. The RecorderEndpoint has a new optional constructor parameter, *videoCodec*, to choose the video codec that is stored in the recording file independently of the container.
+* **H.265 recording in MP4 and MKV, and recording without transcoding** (`#162 <https://github.com/Kurento/kurento/pull/162>`__, related to `#130 <https://github.com/Kurento/kurento/issues/130>`__). The RecorderEndpoint has a new optional constructor parameter, *videoCodec*, to choose the video codec that is stored in the recording file independently of the container. If the incoming video already uses that codec, it is stored without being decoded and encoded again: VP9 in WebM or MKV, H.265 in MP4 or MKV, and so on. The default behavior is unchanged: with ``DEFAULT``, H.264 in MP4 and MKV and VP8 in WebM are still recorded without transcoding when the source already uses them; for the codecs other than the default of the container (VP9, H.265, AV1), passthrough requires setting *videoCodec* explicitly. Thanks to **@Yonge2** for reporting the unexpected transcoding.
+* **Recording WebRTC H.265 without transcoding**. H.265 over WebRTC (available since 7.2 when ``enable-h265=true`` is set in ``WebRtcEndpoint.conf.ini``) can now be combined with *videoCodec* to store the incoming H.265 video in MP4 or MKV without decoding and encoding it again. See the warning about the future default of ``enable-h265`` in `Upcoming changes`_.
+
+* **arm64 support** (`#145 <https://github.com/Kurento/kurento/pull/145>`__, `#153 <https://github.com/Kurento/kurento/pull/153>`__, `#158 <https://github.com/Kurento/kurento/pull/158>`__). Kurento can be built for the ``arm64`` architecture: the Debian packages and the Docker images can be generated for arm64, with helper scripts to build everything and create Docker images locally. Thanks to **@josuse-signicat** for this contribution.
 
 
 
@@ -50,10 +68,70 @@ If the incoming video already uses the requested codec, it is stored as-is, with
 
 
 
+Changed
+=======
+
+* **Docker: Kurento runs as PID 1 also with KMS_UID** (`#176 <https://github.com/Kurento/kurento/pull/176>`__, see also `discussion #175 <https://github.com/orgs/Kurento/discussions/175>`__). The container entrypoint now uses ``setpriv`` instead of ``runuser`` to change to the user given in ``KMS_UID``. Before, when ``KMS_UID`` was set, Kurento ran as a child process and the *soft limit of open files* (``nofile``) from ``docker run --ulimit`` or Docker Compose was not respected, because ``runuser`` applied the limits from PAM. Now the limits of the container are kept, and Kurento is PID 1 regardless of ``KMS_UID``, as it already was when it was unset. Thanks to **@kohenkatz** for this contribution.
+* **Docker: Ubuntu updates are applied in the image** (`#188 <https://github.com/Kurento/kurento/pull/188>`__). The runtime image runs ``apt-get upgrade``, so published images include the latest security updates of Ubuntu packages that were available at build time. Thanks to **@RobinSylvester** for raising this in `#148 <https://github.com/Kurento/kurento/issues/148>`__.
+* **Docker: kurento-dbg is optional** (`#163 <https://github.com/Kurento/kurento/pull/163>`__). If the debug symbols package cannot be installed (the *ddebs* repository is frequently out of sync with Ubuntu), the image build prints a warning and continues, instead of failing.
+* **Java client: custom Netty SslContext for mTLS** (`#139 <https://github.com/Kurento/kurento/pull/139>`__). A new constructor of ``JsonRpcClientNettyWebSocket`` accepts a pre-built ``SslContext``, which allows using custom keystores, truststores or private CAs, for example to present a client certificate to a TLS reverse proxy that requires mutual TLS in front of Kurento Media Server. Kurento's own secure WebSocket endpoint does not validate client certificates, so mTLS needs such a proxy. Existing constructors are unchanged. Thanks to **@swiftsjh02** for this contribution.
+* **Dynamic symbols exported by the media server** (`#149 <https://github.com/Kurento/kurento/pull/149>`__). The ``kurento-media-server`` executable now exports its dynamic symbols, so that external modules can use the module manager of the server.
+* **Range-checked number parsing** (`#150 <https://github.com/Kurento/kurento/pull/150>`__). Calls to ``atoi`` and ``atol`` have been replaced with parsing that checks the range of the value, which makes the handling of invalid or out-of-range numbers more robust. Thanks to **@fab-sgnct** for this contribution.
+* **JavaScript packages are published with NPM trusted publishing** (`#177 <https://github.com/Kurento/kurento/pull/177>`__). The release process no longer uses a long-lived NPM token; packages are published from GitHub Actions with OIDC and provenance.
+* **Security policy** (`#174 <https://github.com/Kurento/kurento/pull/174>`__). The repository now has a ``SECURITY.md`` file that explains how to report vulnerabilities privately.
+
+
+
 Fixed
 =====
 
-* Transcoding to H.265 (for example, when recording H.265 from a source that sends another codec) now works: the encoder is selected regardless of the stream format, and its output is parsed before being muxed or payloaded.
+* Transcoding to H.265 (`#162 <https://github.com/Kurento/kurento/pull/162>`__; for example, when recording H.265 from a source that sends another codec) now works: the encoder is selected regardless of the stream format, and its output is parsed before being muxed or payloaded.
+
+**PlayerEndpoint**
+
+* **setPosition (seek) works** (`#182 <https://github.com/Kurento/kurento/pull/182>`__). Seeking in local files (MP4, WebM, with or without *useEncodedMedia*) no longer raises an error and stops playback, nor truncates a downstream recording.
+* **End Of Stream always reaches the consumers; replay works with transcoding** (`#190 <https://github.com/Kurento/kurento/pull/190>`__). The EOS of the PlayerEndpoint is now delivered to the elements connected after it that propagate it: filters, HubPorts, and RecorderEndpoint (a Composite, whose background is a live source, keeps producing output, so a recording of its output still needs ``stop()``). A RecorderEndpoint with ``stopOnEndOfStream=true`` now finalizes its file when the player ends (before, the MP4 file could be left without its *moov* atom), and the last frames of the recording are no longer lost. Besides, playing a file again after it reached the end now works also when there is a transcoding encoder in the pipeline.
+* **Sources with B-frames** (`#164 <https://github.com/Kurento/kurento/pull/164>`__). With *useEncodedMedia*, most frames of files with B-frames were dropped, and sources that don't start at timestamp 0 had shifted timestamps. Both are fixed.
+* **Base time and clock** (`#178 <https://github.com/Kurento/kurento/pull/178>`__, `#181 <https://github.com/Kurento/kurento/pull/181>`__). The internal sinks no longer run before the pipeline has a base time, which caused a burst of media at the start of each file (and lost the first frames when transcoding). Pausing and resuming works without errors. Also, a critical warning is avoided when the pipeline has no clock yet.
+
+**Composite and AlphaBlending**
+
+* **Late inputs stay audible in the Composite audio mixer** (`#184 <https://github.com/Kurento/kurento/pull/184>`__). When the timestamps of an audio input of a Composite fall behind the mixer (for example, after a WebRTC sender stops sending for several seconds and resumes), all its audio was silently dropped, and the participant was missing from the mix and from the recording for the rest of the session. The mixer now compensates the delay, and removes the compensation when the input catches up. AlphaBlending, which uses the same mixer, gets the same fix. Thanks to **@tienstringee** for this contribution.
+
+**WebRTC**
+
+* **ICE-lite peers** (`#191 <https://github.com/Kurento/kurento/pull/191>`__, fixes `#125 <https://github.com/Kurento/kurento/issues/125>`__). When an SDP Offer contains ``a=ice-lite``, Kurento no longer copies that attribute into its Answer, because Kurento is a full ICE agent. In addition, in that case Kurento takes the *controlling* ICE role (as required by RFC 8445), so that the connection can be established. Thanks to **@Mortega5** for the report.
+* **ICE candidates with priority >= 2^31** (`#161 <https://github.com/Kurento/kurento/pull/161>`__, fixes `#143 <https://github.com/Kurento/kurento/issues/143>`__). Kurento crashed with a segmentation fault when a peer (such as an ESP32 device) sent connectivity checks with such a priority, because libnice wrote it as a negative number. Thanks to **@Chujie-cre** for the report.
+
+**Other**
+
+* **HttpPostEndpoint and key frame requests without a clock** (`#187 <https://github.com/Kurento/kurento/pull/187>`__). The HttpPostEndpoint and the rate limiting of key frame requests no longer emit GLib critical warnings when the element has no clock yet.
+* **Deadlock on shutdown** (`#180 <https://github.com/Kurento/kurento/pull/180>`__). Fixed a deadlock in the MediaSet that could prevent Kurento Media Server from exiting when stopped.
+
+
+
+Infrastructure and tests
+========================
+
+* CI: updated GitHub Actions to the latest releases, selection of self-hosted runners by CPU architecture, retries of transient *apt* failures, and separate AddressSanitizer image build.
+* Tests: fixed several intermittent failures and hangs in the unit tests (*webrtcendpoint*, *rtpendpoint*, *playerendpoint*, *faceoverlay*), and added tests for the new features.
+
+
+
+Thanks
+======
+
+Thanks to everyone who contributed to this release:
+
+* **@tienstringee**, for keeping late inputs audible in the Composite audio mixer (`#184 <https://github.com/Kurento/kurento/pull/184>`__).
+* **@kohenkatz**, for the Docker *setpriv* change that respects ``ulimit`` (`#176 <https://github.com/Kurento/kurento/pull/176>`__).
+* **@swiftsjh02**, for the custom SslContext in the Java client (`#139 <https://github.com/Kurento/kurento/pull/139>`__).
+* **@fab-sgnct**, for the range-checked number parsing (`#150 <https://github.com/Kurento/kurento/pull/150>`__).
+* **@josuse-signicat**, for the arm64 build support (`#145 <https://github.com/Kurento/kurento/pull/145>`__).
+* **@RobinSylvester**, for reporting outdated packages in the Docker image (`#148 <https://github.com/Kurento/kurento/issues/148>`__).
+* **@Mortega5**, for reporting the invalid ICE-lite attribute in the SDP Answer (`#125 <https://github.com/Kurento/kurento/issues/125>`__).
+* **@Chujie-cre**, for reporting the crash with ESP32 clients (`#143 <https://github.com/Kurento/kurento/issues/143>`__).
+* **@Yonge2**, for reporting the unexpected transcoding when recording (`#130 <https://github.com/Kurento/kurento/issues/130>`__).
 
 
 
