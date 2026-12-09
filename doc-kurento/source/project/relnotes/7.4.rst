@@ -37,8 +37,6 @@ Added
 
 * **arm64 support** (`#145 <https://github.com/Kurento/kurento/pull/145>`__, `#153 <https://github.com/Kurento/kurento/pull/153>`__, `#158 <https://github.com/Kurento/kurento/pull/158>`__). Kurento can be built for the ``arm64`` architecture: the Debian packages and the Docker images can be generated for arm64, with helper scripts to build everything and create Docker images locally. Thanks to **@josuse-signicat** for this contribution.
 
-* **Late inputs stay audible in the Composite audio mixer** (`#184 <https://github.com/Kurento/kurento/pull/184>`__). When the timestamps of an audio input of a Composite fall behind the mixer (for example, after a WebRTC sender stops sending for several seconds and resumes), all its audio was silently dropped, and the participant was missing from the mix and from the recording for the rest of the session. The mixer now compensates the delay, and removes the compensation when the input catches up. AlphaBlending, which uses the same mixer, gets the same fix. Thanks to **@tienstringee** for this contribution.
-
 
 
 Choosing the recording video codec
@@ -95,6 +93,10 @@ Fixed
 * **End Of Stream always reaches the consumers; replay works with transcoding** (`#190 <https://github.com/Kurento/kurento/pull/190>`__). The EOS of the PlayerEndpoint is now delivered to the elements connected after it that propagate it: filters, HubPorts, and RecorderEndpoint (a Composite, whose background is a live source, keeps producing output, so a recording of its output still needs ``stop()``). A RecorderEndpoint with ``stopOnEndOfStream=true`` now finalizes its file when the player ends (before, the MP4 file could be left without its *moov* atom), and the last frames of the recording are no longer lost. Besides, playing a file again after it reached the end now works also when there is a transcoding encoder in the pipeline.
 * **Sources with B-frames** (`#164 <https://github.com/Kurento/kurento/pull/164>`__). With *useEncodedMedia*, most frames of files with B-frames were dropped, and sources that don't start at timestamp 0 had shifted timestamps. Both are fixed.
 * **Base time and clock** (`#178 <https://github.com/Kurento/kurento/pull/178>`__, `#181 <https://github.com/Kurento/kurento/pull/181>`__). The internal sinks no longer run before the pipeline has a base time, which caused a burst of media at the start of each file (and lost the first frames when transcoding). Pausing and resuming works without errors. Also, a critical warning is avoided when the pipeline has no clock yet.
+
+**Composite and AlphaBlending**
+
+* **Late inputs stay audible in the Composite audio mixer** (`#184 <https://github.com/Kurento/kurento/pull/184>`__). When the timestamps of an audio input of a Composite fall behind the mixer (for example, after a WebRTC sender stops sending for several seconds and resumes), all its audio was silently dropped, and the participant was missing from the mix and from the recording for the rest of the session. The mixer now compensates the delay, and removes the compensation when the input catches up. AlphaBlending, which uses the same mixer, gets the same fix. Thanks to **@tienstringee** for this contribution.
 
 **WebRTC**
 
