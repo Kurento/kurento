@@ -1,6 +1,6 @@
-kurento-module-gstreamer-example (7.3.1-1kurento1) UNRELEASED; urgency=medium
+kurento-module-gstreamer-example (7.4.0-1kurento1) UNRELEASED; urgency=medium
 
   [ Kurento ]
   * Initial release.
 
- -- Saul Pablo Labajo Izquierdo <slabajo@naevatec.com>  Tue, 02 Dec 2025 09:24:30 +0000
+ -- Kurento <kurento@openvidu.io>  Thu, 10 Dec 2026 12:02:29 +0000
