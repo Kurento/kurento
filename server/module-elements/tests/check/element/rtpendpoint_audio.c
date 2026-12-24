@@ -20,6 +20,8 @@
 #endif
 
 #include <gst/check/gstcheck.h>
+#include <gst/rtp/gstrtcpbuffer.h>
+#include <gst/rtp/gstrtpbuffer.h>
 #include <gst/sdp/gstsdpmessage.h>
 
 #include <kmstestutils.h>
@@ -641,6 +643,193 @@ GST_START_TEST (test_opus_sendrecv_ipv6)
 GST_END_TEST;
 #endif
 
+/* RTCP Sender Reports */
+
+#define SR_CLOCK_RATE 48000
+#define SR_COUNT 2
+
+typedef struct _SenderReportData
+{
+  GMainLoop *loop;
+  GMutex mutex;
+  gboolean rtp_sent;
+  guint32 last_rtp_time;        /* Timestamp of the last RTP packet sent */
+  guint sr_count;
+  guint sr_wrong;
+} SenderReportData;
+
+static GstPadProbeReturn
+sr_test_rtp_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  SenderReportData *data = user_data;
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buffer;
+
+  if (GST_PAD_PROBE_INFO_TYPE (info) & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+    buffer = gst_buffer_list_get (GST_PAD_PROBE_INFO_BUFFER_LIST (info), 0);
+  } else {
+    buffer = GST_PAD_PROBE_INFO_BUFFER (info);
+  }
+
+  fail_unless (gst_rtp_buffer_map (buffer, GST_MAP_READ, &rtp));
+  g_mutex_lock (&data->mutex);
+  data->last_rtp_time = gst_rtp_buffer_get_timestamp (&rtp);
+  data->rtp_sent = TRUE;
+  g_mutex_unlock (&data->mutex);
+  gst_rtp_buffer_unmap (&rtp);
+
+  return GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn
+sr_test_rtcp_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  SenderReportData *data = user_data;
+  GstRTCPBuffer rtcp = GST_RTCP_BUFFER_INIT;
+  GstRTCPPacket packet;
+  gboolean more;
+
+  fail_unless (gst_rtcp_buffer_map (GST_PAD_PROBE_INFO_BUFFER (info),
+          GST_MAP_READ, &rtcp));
+
+  for (more = gst_rtcp_buffer_get_first_packet (&rtcp, &packet); more;
+      more = gst_rtcp_packet_move_to_next (&packet)) {
+    guint32 sr_rtp_time;
+    gint32 diff;
+
+    if (gst_rtcp_packet_get_type (&packet) != GST_RTCP_TYPE_SR) {
+      continue;
+    }
+
+    gst_rtcp_packet_sr_get_sender_info (&packet, NULL, NULL, &sr_rtp_time, NULL,
+        NULL);
+
+    g_mutex_lock (&data->mutex);
+    if (data->rtp_sent) {
+      /* RTP timestamps wrap around, so compare them with a signed difference */
+      diff = (gint32) (sr_rtp_time - data->last_rtp_time);
+      GST_INFO_OBJECT (pad, "SR RTP time: %u, last RTP packet: %u, diff: %d",
+          sr_rtp_time, data->last_rtp_time, diff);
+      if (ABS ((gint64) diff) > SR_CLOCK_RATE) {
+        data->sr_wrong++;
+      }
+      if (++data->sr_count == SR_COUNT) {
+        g_idle_add (quit_main_loop_idle, data->loop);
+      }
+    }
+    g_mutex_unlock (&data->mutex);
+  }
+
+  gst_rtcp_buffer_unmap (&rtcp);
+
+  return GST_PAD_PROBE_OK;
+}
+
+static void
+sr_test_rtpbin_pad_added (GstElement * rtpbin, GstPad * pad, gpointer data)
+{
+  if (g_str_has_prefix (GST_PAD_NAME (pad), "send_rtp_src_")) {
+    gst_pad_add_probe (pad,
+        GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST,
+        sr_test_rtp_probe, data, NULL);
+  } else if (g_str_has_prefix (GST_PAD_NAME (pad), "send_rtcp_src_")) {
+    gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER, sr_test_rtcp_probe, data,
+        NULL);
+  }
+}
+
+static gboolean
+sr_test_timeout (gpointer data)
+{
+  fail ("Timed out waiting for RTCP Sender Reports");
+  return FALSE;
+}
+
+/* The RTP time of a Sender Report must belong to the timeline of the RTP
+ * packets of the same stream (RFC 3550, section 6.4.1). Receivers use it to
+ * synchronize audio and video. */
+GST_START_TEST (test_sender_report_rtp_time)
+{
+  GArray *codecs_array;
+  gchar *codecs[] = { "OPUS/48000/1", NULL };
+  SenderReportData data = { 0 };
+  gchar *sender_sess_id, *receiver_sess_id;
+  GstSDPMessage *offer, *answer;
+  GstElement *pipeline = gst_pipeline_new (NULL);
+  GstBus *bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
+  GstElement *audiotestsrc = gst_element_factory_make ("audiotestsrc", NULL);
+  GstElement *audio_enc = gst_element_factory_make ("opusenc", NULL);
+  GstElement *sender = gst_element_factory_make ("rtpendpoint", NULL);
+  GstElement *receiver = gst_element_factory_make ("rtpendpoint", NULL);
+  GstElement *rtpbin;
+  GstIterator *it;
+  GValue item = G_VALUE_INIT;
+  gboolean answer_ok;
+  guint id;
+
+  data.loop = g_main_loop_new (NULL, TRUE);
+  g_mutex_init (&data.mutex);
+
+  gst_bus_add_signal_watch (bus);
+  g_signal_connect (bus, "message", G_CALLBACK (bus_msg), pipeline);
+
+  codecs_array = create_codecs_array (codecs);
+  g_object_set (sender, "num-audio-medias", 1, "audio-codecs",
+      g_array_ref (codecs_array), NULL);
+  g_object_set (receiver, "num-audio-medias", 1, "audio-codecs",
+      g_array_ref (codecs_array), NULL);
+  g_array_unref (codecs_array);
+
+  it = gst_bin_iterate_all_by_element_factory_name (GST_BIN (sender), "rtpbin");
+  fail_unless (gst_iterator_next (it, &item) == GST_ITERATOR_OK);
+  rtpbin = g_value_get_object (&item);
+  g_signal_connect (rtpbin, "pad-added", G_CALLBACK (sr_test_rtpbin_pad_added),
+      &data);
+  g_value_unset (&item);
+  gst_iterator_free (it);
+
+  g_object_set (audiotestsrc, "is-live", TRUE, NULL);
+
+  gst_bin_add_many (GST_BIN (pipeline), sender, receiver, NULL);
+  connect_sink_async (sender, audiotestsrc, audio_enc, NULL, pipeline,
+      SINK_AUDIO_STREAM);
+
+  gst_element_set_state (pipeline, GST_STATE_PLAYING);
+
+  /* SDP negotiation */
+  g_signal_emit_by_name (sender, "create-session", &sender_sess_id);
+  g_signal_emit_by_name (receiver, "create-session", &receiver_sess_id);
+  g_signal_emit_by_name (sender, "generate-offer", sender_sess_id, &offer);
+  fail_unless (offer != NULL);
+  g_signal_emit_by_name (receiver, "process-offer", receiver_sess_id, offer,
+      &answer);
+  fail_unless (answer != NULL);
+  g_signal_emit_by_name (sender, "process-answer", sender_sess_id, answer,
+      &answer_ok);
+  fail_unless (answer_ok);
+  gst_sdp_message_free (offer);
+  gst_sdp_message_free (answer);
+
+  id = g_timeout_add_seconds (30, sr_test_timeout, NULL);
+  g_main_loop_run (data.loop);
+  g_source_remove (id);
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+
+  fail_unless (data.sr_wrong == 0,
+      "%u of %u Sender Reports have an RTP time unrelated to the RTP packets",
+      data.sr_wrong, data.sr_count);
+
+  gst_bus_remove_signal_watch (bus);
+  g_object_unref (bus);
+  g_object_unref (pipeline);
+  g_main_loop_unref (data.loop);
+  g_mutex_clear (&data.mutex);
+  g_free (sender_sess_id);
+  g_free (receiver_sess_id);
+}
+GST_END_TEST;
+
 /*
  * End of test cases
  */
@@ -659,6 +848,8 @@ rtpendpoint_audio_test_suite (void)
 #ifndef DISABLE_IPV6_TESTS
   tcase_add_test (tc_chain, test_opus_sendrecv_ipv6);
 #endif
+
+  tcase_add_test (tc_chain, test_sender_report_rtp_time);
 
   return s;
 }
