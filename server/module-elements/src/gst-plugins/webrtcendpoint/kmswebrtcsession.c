@@ -1585,6 +1585,205 @@ kms_webrtc_session_remote_is_ice_lite (const GstSDPMessage * sdp)
   return FALSE;
 }
 
+#define SDP_FINGERPRINT_ATTR "fingerprint"
+
+static gboolean
+kms_webrtc_session_attr_is_fingerprint (const GstSDPAttribute * attr)
+{
+  return g_ascii_strcasecmp (attr->key, SDP_FINGERPRINT_ATTR) == 0;
+}
+
+/* An attribute without value or with an empty one counts as a fingerprint
+ * that cannot match, not as a missing one */
+static const gchar *
+kms_webrtc_session_attr_value (const GstSDPAttribute * attr)
+{
+  return attr->value != NULL ? attr->value : "";
+}
+
+static gboolean
+kms_webrtc_session_sdp_has_fingerprint (const GstSDPMessage * sdp)
+{
+  guint i, m, j;
+
+  for (i = 0; i < gst_sdp_message_attributes_len (sdp); i++) {
+    if (kms_webrtc_session_attr_is_fingerprint (gst_sdp_message_get_attribute
+            (sdp, i))) {
+      return TRUE;
+    }
+  }
+
+  for (m = 0; m < gst_sdp_message_medias_len (sdp); m++) {
+    const GstSDPMedia *media = gst_sdp_message_get_media (sdp, m);
+
+    for (j = 0; j < gst_sdp_media_attributes_len (media); j++) {
+      if (kms_webrtc_session_attr_is_fingerprint (gst_sdp_media_get_attribute
+              (media, j))) {
+        return TRUE;
+      }
+    }
+  }
+
+  return FALSE;
+}
+
+/* Adds the "a=fingerprint" values of the session, or of the media if
+ * 'media' is not NULL, to 'fingerprints' (they belong to the SDP). Returns
+ * how many it added. */
+static guint
+kms_webrtc_session_collect_fingerprints (const GstSDPMessage * sdp,
+    const GstSDPMedia * media, GPtrArray * fingerprints)
+{
+  guint i, n = 0;
+
+  if (media != NULL) {
+    for (i = 0; i < gst_sdp_media_attributes_len (media); i++) {
+      const GstSDPAttribute *attr = gst_sdp_media_get_attribute (media, i);
+
+      if (kms_webrtc_session_attr_is_fingerprint (attr)) {
+        g_ptr_array_add (fingerprints,
+            (gpointer) kms_webrtc_session_attr_value (attr));
+        n++;
+      }
+    }
+  } else {
+    for (i = 0; i < gst_sdp_message_attributes_len (sdp); i++) {
+      const GstSDPAttribute *attr = gst_sdp_message_get_attribute (sdp, i);
+
+      if (kms_webrtc_session_attr_is_fingerprint (attr)) {
+        g_ptr_array_add (fingerprints,
+            (gpointer) kms_webrtc_session_attr_value (attr));
+        n++;
+      }
+    }
+  }
+
+  return n;
+}
+
+/* The connection of a media, if the media is going to be started */
+static KmsWebRtcBaseConnection *
+kms_webrtc_session_get_started_connection (KmsWebrtcSession * self,
+    guint index)
+{
+  KmsSdpSession *sdp_sess = KMS_SDP_SESSION (self);
+  const GstSDPMedia *neg_media =
+      gst_sdp_message_get_media (sdp_sess->neg_sdp, index);
+  KmsWebRtcBaseConnection *conn;
+  KmsSdpMediaHandler *handler;
+
+  if (sdp_utils_media_is_inactive (neg_media)) {
+    return NULL;
+  }
+
+  handler = kms_sdp_agent_get_handler_by_index (sdp_sess->agent, index);
+  if (handler == NULL) {
+    return NULL;
+  }
+
+  conn = kms_webrtc_session_get_connection (self, handler);
+  g_object_unref (handler);
+
+  return conn;
+}
+
+/* Sets the DTLS fingerprints that each connection accepts from its peer, from
+ * the "a=fingerprint" attributes of the remote SDP (RFC 8122, section 5):
+ * the ones of the media, or the ones of the session if the media has none. A
+ * bundled connection carries several medias and accepts the ones of all of
+ * them.
+ *
+ * Whether to verify is a property of the SDP: only an SDP that has no
+ * fingerprint at all, in the session or in any media, active or not, is
+ * accepted without verification. If the SDP has some, a connection that
+ * would be left with none (its medias are inactive or have no fingerprint,
+ * for instance a bundle whose tagged media is inactive) accepts all those of
+ * the SDP, so it can never skip the verification.
+ *
+ * This is done for all the connections, each one getting its complete set in
+ * a single atomic replacement, before the remote ICE credentials are set
+ * (gst_media_add_remote_candidates calls set_remote_credentials): until then
+ * ICE cannot connect, so no DTLS handshake can complete and nobody can see a
+ * partial or empty set. The connections are already in PLAYING at this point
+ * (kms_base_rtp_session_start_transport_send), so configure_connection is not
+ * what guards this. Do not move the setting of the remote credentials before
+ * this call: it would open the race again. Returns the connections, to check
+ * them again later. */
+static GHashTable *
+kms_webrtc_session_set_expected_peer_fingerprints (KmsWebrtcSession * self)
+{
+  KmsSdpSession *sdp_sess = KMS_SDP_SESSION (self);
+  const GstSDPMessage *remote_sdp = sdp_sess->remote_sdp;
+  gboolean sdp_has_fingerprint =
+      kms_webrtc_session_sdp_has_fingerprint (remote_sdp);
+  GHashTable *conns = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+      NULL, (GDestroyNotify) g_ptr_array_unref);
+  GHashTableIter iter;
+  gpointer key, value;
+  GPtrArray *all = g_ptr_array_new ();
+  guint index, len = gst_sdp_message_medias_len (sdp_sess->neg_sdp);
+
+  for (index = 0; index < len; index++) {
+    const GstSDPMedia *rem_media = gst_sdp_message_get_media (remote_sdp,
+        index);
+    KmsWebRtcBaseConnection *conn =
+        kms_webrtc_session_get_started_connection (self, index);
+    GPtrArray *fingerprints;
+    GPtrArray *media_fps;
+    guint j;
+
+    if (conn == NULL) {
+      continue;
+    }
+
+    fingerprints = g_hash_table_lookup (conns, conn);
+    if (fingerprints == NULL) {
+      fingerprints = g_ptr_array_new ();
+      g_hash_table_insert (conns, conn, fingerprints);
+    }
+
+    media_fps = g_ptr_array_new ();
+    if (kms_webrtc_session_collect_fingerprints (remote_sdp, rem_media,
+            media_fps) == 0) {
+      kms_webrtc_session_collect_fingerprints (remote_sdp, NULL, media_fps);
+    }
+    for (j = 0; j < media_fps->len; j++) {
+      g_ptr_array_add (fingerprints, g_ptr_array_index (media_fps, j));
+    }
+    g_ptr_array_unref (media_fps);
+  }
+
+  if (sdp_has_fingerprint) {
+    kms_webrtc_session_collect_fingerprints (remote_sdp, NULL, all);
+    for (index = 0; index < gst_sdp_message_medias_len (remote_sdp); index++) {
+      kms_webrtc_session_collect_fingerprints (remote_sdp,
+          gst_sdp_message_get_media (remote_sdp, index), all);
+    }
+  }
+
+  GST_DEBUG_OBJECT (self, "SDP has fingerprint: %d, all: %u",
+      sdp_has_fingerprint, all->len);
+  g_hash_table_iter_init (&iter, conns);
+  while (g_hash_table_iter_next (&iter, &key, &value)) {
+    GPtrArray *fingerprints = value;
+    guint i;
+
+    if (fingerprints->len == 0) {
+      for (i = 0; i < all->len; i++) {
+        g_ptr_array_add (fingerprints, g_ptr_array_index (all, i));
+      }
+    }
+
+    g_ptr_array_add (fingerprints, NULL);
+    kms_webrtc_base_connection_set_expected_peer_fingerprints (key,
+        (const gchar * const *) fingerprints->pdata, FALSE);
+  }
+
+  g_ptr_array_unref (all);
+
+  return conns;
+}
+
 void
 kms_webrtc_session_start_transport_send (KmsWebrtcSession * self,
     gboolean offerer)
@@ -1592,6 +1791,9 @@ kms_webrtc_session_start_transport_send (KmsWebrtcSession * self,
   KmsSdpSession *sdp_sess = KMS_SDP_SESSION (self);
   const gchar *ufrag, *pwd;
   guint index, len;
+  GHashTable *configured_conns;
+  GHashTableIter iter;
+  gpointer conn_key;
 
   /*  [rfc5245#section-5.2]
    *  The agent that generated the offer which
@@ -1627,6 +1829,12 @@ kms_webrtc_session_start_transport_send (KmsWebrtcSession * self,
         "Negotiated SDP and remote SDP do not have the same number of medias");
     g_assert_not_reached ();
   }
+
+  /* The DTLS peer has to present one of the certificates that the remote SDP
+   * announces. This has to be in place for all the connections before the
+   * remote ICE credentials are set (in gst_media_add_remote_candidates below),
+   * and replaces what a previous negotiation announced. */
+  configured_conns = kms_webrtc_session_set_expected_peer_fingerprints (self);
 
   for (index = 0; index < len; index++) {
     const GstSDPMedia *neg_media =
@@ -1672,6 +1880,13 @@ kms_webrtc_session_start_transport_send (KmsWebrtcSession * self,
         "Started transport for media: %s, index: %u",
         gst_sdp_media_get_media (neg_media), index);
   }
+
+  /* Once per connection, with the complete sets in place */
+  g_hash_table_iter_init (&iter, configured_conns);
+  while (g_hash_table_iter_next (&iter, &conn_key, NULL)) {
+    kms_webrtc_base_connection_recheck_peers (conn_key);
+  }
+  g_hash_table_unref (configured_conns);
 
   kms_webrtc_session_remote_sdp_add_stored_ice_candidates (self);
 

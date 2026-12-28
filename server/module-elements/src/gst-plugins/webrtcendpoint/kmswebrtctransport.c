@@ -18,6 +18,7 @@
 #include <commons/kmsstats.h>
 
 #include "kmswebrtctransport.h"
+#include <commons/kmsrefstruct.h>
 #include <stdlib.h>
 
 #define GST_CAT_DEFAULT kmswebrtctransport
@@ -30,6 +31,143 @@ G_DEFINE_TYPE_WITH_CODE (KmsWebRtcTransport, kms_webrtc_transport,
     G_TYPE_OBJECT,
     GST_DEBUG_CATEGORY_INIT (GST_CAT_DEFAULT, GST_DEFAULT_NAME, 0,
         GST_DEFAULT_NAME));
+
+/* Closed (open == 0) until the remote DTLS certificate has been verified */
+typedef struct _KmsWebRtcTransportGate
+{
+  KmsRefStruct ref;
+  gint open;                    /* atomic */
+  GMutex lock;
+  gchar *peer_pem;              /* protected by lock */
+} KmsWebRtcTransportGate;
+
+static void
+kms_webrtc_transport_gate_destroy (KmsWebRtcTransportGate * gate)
+{
+  g_free (gate->peer_pem);
+  g_mutex_clear (&gate->lock);
+  g_slice_free (KmsWebRtcTransportGate, gate);
+}
+
+static KmsWebRtcTransportGate *
+kms_webrtc_transport_gate_new ()
+{
+  KmsWebRtcTransportGate *gate = g_slice_new0 (KmsWebRtcTransportGate);
+
+  g_mutex_init (&gate->lock);
+
+  kms_ref_struct_init (KMS_REF_STRUCT_CAST (gate),
+      (GDestroyNotify) kms_webrtc_transport_gate_destroy);
+
+  return gate;
+}
+
+static GstPadProbeReturn
+kms_webrtc_transport_gate_probe (GstPad * pad, GstPadProbeInfo * info,
+    gpointer user_data)
+{
+  KmsWebRtcTransportGate *gate = user_data;
+
+  if (g_atomic_int_get (&gate->open)) {
+    return GST_PAD_PROBE_PASS;
+  }
+
+  return GST_PAD_PROBE_DROP;
+}
+
+static void
+kms_webrtc_transport_gate_pad (KmsWebRtcTransportGate * gate, GstPad * pad)
+{
+  gst_pad_add_probe (pad,
+      GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST,
+      kms_webrtc_transport_gate_probe,
+      kms_ref_struct_ref (KMS_REF_STRUCT_CAST (gate)),
+      (GDestroyNotify) kms_ref_struct_unref);
+}
+
+static gboolean
+kms_webrtc_transport_gate_static_pad (GstElement * element, GstPad * pad,
+    gpointer user_data)
+{
+  kms_webrtc_transport_gate_pad (user_data, pad);
+
+  return TRUE;
+}
+
+/* Request pads, such as the ones for the data channels, are created later */
+static void
+kms_webrtc_transport_gate_src_pad_added (GstElement * element, GstPad * pad,
+    gpointer user_data)
+{
+  if (GST_PAD_IS_SRC (pad)) {
+    kms_webrtc_transport_gate_pad (user_data, pad);
+  }
+}
+
+static void
+kms_webrtc_transport_gate_sink_pad_added (GstElement * element, GstPad * pad,
+    gpointer user_data)
+{
+  if (GST_PAD_IS_SINK (pad)) {
+    kms_webrtc_transport_gate_pad (user_data, pad);
+  }
+}
+
+static void
+kms_webrtc_transport_close_gates (KmsWebRtcTransport * tr)
+{
+  /* Decoded media coming from the peer */
+  gst_element_foreach_src_pad (tr->src->dtlssrtpdec,
+      kms_webrtc_transport_gate_static_pad, tr->gate);
+  g_signal_connect_data (tr->src->dtlssrtpdec, "pad-added",
+      G_CALLBACK (kms_webrtc_transport_gate_src_pad_added),
+      kms_ref_struct_ref (KMS_REF_STRUCT_CAST (tr->gate)),
+      (GClosureNotify) kms_ref_struct_unref, 0);
+
+  /* Media sent to the peer */
+  gst_element_foreach_sink_pad (tr->sink->dtlssrtpenc,
+      kms_webrtc_transport_gate_static_pad, tr->gate);
+  g_signal_connect_data (tr->sink->dtlssrtpenc, "pad-added",
+      G_CALLBACK (kms_webrtc_transport_gate_sink_pad_added),
+      kms_ref_struct_ref (KMS_REF_STRUCT_CAST (tr->gate)),
+      (GClosureNotify) kms_ref_struct_unref, 0);
+}
+
+gboolean
+kms_webrtc_transport_set_peer_verified (KmsWebRtcTransport * tr,
+    gboolean verified)
+{
+  gint new_state = verified ? 1 : 0;
+
+  return g_atomic_int_exchange (&tr->gate->open, new_state) != new_state;
+}
+
+void
+kms_webrtc_transport_set_peer_pem (KmsWebRtcTransport * tr, const gchar * pem)
+{
+  g_mutex_lock (&tr->gate->lock);
+  g_free (tr->gate->peer_pem);
+  tr->gate->peer_pem = g_strdup (pem);
+  g_mutex_unlock (&tr->gate->lock);
+}
+
+gchar *
+kms_webrtc_transport_dup_peer_pem (KmsWebRtcTransport * tr)
+{
+  gchar *pem;
+
+  g_mutex_lock (&tr->gate->lock);
+  pem = g_strdup (tr->gate->peer_pem);
+  g_mutex_unlock (&tr->gate->lock);
+
+  return pem;
+}
+
+gboolean
+kms_webrtc_transport_is_peer_verified (KmsWebRtcTransport * tr)
+{
+  return g_atomic_int_get (&tr->gate->open) != 0;
+}
 
 static void
 element_remove_probe (GstElement * e, const gchar * pad_name, gulong id)
@@ -56,6 +194,11 @@ kms_webrtc_transport_finalize (GObject * object)
   g_clear_object (&self->src);
   g_clear_object (&self->sink);
 
+  if (self->gate != NULL) {
+    kms_ref_struct_unref (KMS_REF_STRUCT_CAST (self->gate));
+    self->gate = NULL;
+  }
+
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
@@ -74,6 +217,7 @@ kms_webrtc_transport_init (KmsWebRtcTransport * self)
   self->src = KMS_WEBRTC_TRANSPORT_SRC (kms_webrtc_transport_src_nice_new ());
   self->sink =
       KMS_WEBRTC_TRANSPORT_SINK (kms_webrtc_transport_sink_nice_new ());
+  self->gate = kms_webrtc_transport_gate_new ();
 }
 
 KmsWebRtcTransport *
@@ -95,6 +239,8 @@ kms_webrtc_transport_new (KmsIceBaseAgent * agent,
     g_object_unref (tr);
     return NULL;
   }
+
+  kms_webrtc_transport_close_gates (tr);
 
   if (pem_certificate != NULL) {
     g_object_set (G_OBJECT (tr->src->dtlssrtpdec), "pem", pem_certificate,

@@ -264,6 +264,13 @@ kms_webrtc_bundle_connection_get_property (GObject * object,
 static void
 connected_cb (GstElement * dtlssrtpenc, gpointer self)
 {
+  KmsWebRtcBundleConnection *conn = KMS_WEBRTC_BUNDLE_CONNECTION (self);
+
+  if (!kms_webrtc_base_connection_verify_peer (KMS_WEBRTC_BASE_CONNECTION
+          (conn), conn->priv->tr)) {
+    return;
+  }
+
   kms_i_rtp_connection_connected_signal (self);
 }
 
@@ -302,8 +309,8 @@ kms_webrtc_bundle_connection_new (KmsIceBaseAgent * agent,
   g_signal_connect (priv->tr->sink->dtlssrtpenc, "on-key-set",
       G_CALLBACK (connected_cb), conn);
 
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr->sink->dtlssrtpenc, "bundle", "dtlssrtpenc");
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr->src->dtlssrtpdec, "bundle", "dtlssrtpdec");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr, priv->tr->sink->dtlssrtpenc, "bundle", "dtlssrtpenc");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr, priv->tr->src->dtlssrtpdec, "bundle", "dtlssrtpdec");
   
   return conn;
 }

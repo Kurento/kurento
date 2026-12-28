@@ -77,6 +77,9 @@ typedef struct _KmsWebRtcTransport
 
   gulong src_probe;
   gulong sink_probe;
+
+  /* Shared with the pad probes that hold the media back */
+  struct _KmsWebRtcTransportGate *gate;
 } KmsWebRtcTransport;
 
 struct _KmsWebRtcTransportClass
@@ -92,6 +95,19 @@ KmsWebRtcTransport *kms_webrtc_transport_new (KmsIceBaseAgent * agent,
 void kms_webrtc_transport_enable_latency_notification (KmsWebRtcTransport * tr,
   BufferLatencyCallback cb, gpointer user_data, GDestroyNotify destroy_data);
 void kms_webrtc_transport_disable_latency_notification (KmsWebRtcTransport * tr);
+
+/* Until the DTLS peer is verified (see kms_webrtc_base_connection_verify_peer)
+ * no media is allowed to pass through the transport: the buffers that the DTLS
+ * decoder produces and the ones sent to the DTLS encoder are dropped. Returns
+ * TRUE if the state changed. */
+gboolean kms_webrtc_transport_set_peer_verified (KmsWebRtcTransport * tr,
+    gboolean verified);
+gboolean kms_webrtc_transport_is_peer_verified (KmsWebRtcTransport * tr);
+/* Copy of the certificate (PEM) that the peer presented, kept to check it
+ * again later without touching the DTLS elements */
+void kms_webrtc_transport_set_peer_pem (KmsWebRtcTransport * tr,
+    const gchar * pem);
+gchar *kms_webrtc_transport_dup_peer_pem (KmsWebRtcTransport * tr);
 
 G_END_DECLS
 

@@ -242,6 +242,11 @@ rtp_connected_cb (GstElement * dtlssrtpenc, gpointer data)
   KmsWebRtcConnection *self = data;
   gboolean signal;
 
+  if (!kms_webrtc_base_connection_verify_peer (KMS_WEBRTC_BASE_CONNECTION
+          (self), self->priv->rtp_tr)) {
+    return;
+  }
+
   g_mutex_lock (&self->priv->mutex);
   self->priv->rtp_tr_connected = TRUE;
   signal = self->priv->rtcp_tr_connected;
@@ -257,6 +262,11 @@ rtcp_connected_cb (GstElement * dtlssrtpenc, gpointer data)
 {
   KmsWebRtcConnection *self = data;
   gboolean signal;
+
+  if (!kms_webrtc_base_connection_verify_peer (KMS_WEBRTC_BASE_CONNECTION
+          (self), self->priv->rtcp_tr)) {
+    return;
+  }
 
   g_mutex_lock (&self->priv->mutex);
   self->priv->rtcp_tr_connected = TRUE;
@@ -307,10 +317,10 @@ kms_webrtc_connection_new (KmsIceBaseAgent * agent, GMainContext * context,
   g_signal_connect (priv->rtcp_tr->sink->dtlssrtpenc, "on-key-set",
       G_CALLBACK (rtcp_connected_cb), conn);
 
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtp_tr->sink->dtlssrtpenc, "rtp", "dtlssrtpenc");
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtp_tr->src->dtlssrtpdec, "rtp", "dtlssrtpdec");
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtcp_tr->sink->dtlssrtpenc, "rtcp", "dtlssrtpenc");
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtcp_tr->src->dtlssrtpdec, "rtcp", "dtlssrtpdec");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtp_tr, priv->rtp_tr->sink->dtlssrtpenc, "rtp", "dtlssrtpenc");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtp_tr, priv->rtp_tr->src->dtlssrtpdec, "rtp", "dtlssrtpdec");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtcp_tr, priv->rtcp_tr->sink->dtlssrtpenc, "rtcp", "dtlssrtpenc");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->rtcp_tr, priv->rtcp_tr->src->dtlssrtpdec, "rtcp", "dtlssrtpdec");
   
   return conn;
 }

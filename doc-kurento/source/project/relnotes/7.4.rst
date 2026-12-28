@@ -102,6 +102,7 @@ Fixed
 
 * **ICE-lite peers** (`#191 <https://github.com/Kurento/kurento/pull/191>`__, fixes `#125 <https://github.com/Kurento/kurento/issues/125>`__). When an SDP Offer contains ``a=ice-lite``, Kurento no longer copies that attribute into its Answer, because Kurento is a full ICE agent. In addition, in that case Kurento takes the *controlling* ICE role (as required by RFC 8445), so that the connection can be established. Thanks to **@Mortega5** for the report.
 * **ICE candidates with priority >= 2^31** (`#161 <https://github.com/Kurento/kurento/pull/161>`__, fixes `#143 <https://github.com/Kurento/kurento/issues/143>`__). Kurento crashed with a segmentation fault when a peer (such as an ESP32 device) sent connectivity checks with such a priority, because libnice wrote it as a negative number. Thanks to **@Chujie-cre** for the report.
+* The WebRtcEndpoint now verifies that the DTLS certificate of the remote peer matches one of the ``a=fingerprint`` attributes of the remote SDP, and rejects the connection (``DtlsConnectionStateChange`` with state ``FAILED``) if it does not. An SDP without any fingerprint is still accepted, with a warning. See :ref:`features-security-kms-dtls-verification`.
 
 **Other**
 

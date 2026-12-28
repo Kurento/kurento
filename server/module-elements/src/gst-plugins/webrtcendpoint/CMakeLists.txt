@@ -136,6 +136,7 @@ target_link_libraries(kmswebrtcendpoint
   ${gstreamer-base-1.0_LIBRARIES}
   ${gstreamer-pbutils-1.0_LIBRARIES}
   ${nice_LIBRARIES}
+  ${openssl_LIBRARIES}
 )
 
 set_property (TARGET kmswebrtcendpoint
@@ -146,6 +147,7 @@ set_property (TARGET kmswebrtcendpoint
     ${gstreamer-1.0_INCLUDE_DIRS}
     ${gstreamer-sctp-1.0_INCLUDE_DIRS}
     ${nice_INCLUDE_DIRS}
+    ${openssl_INCLUDE_DIRS}
 )
 
 set_target_properties(kmswebrtcendpoint PROPERTIES PUBLIC_HEADER "${KMS_WEBRTC_HEADERS}")

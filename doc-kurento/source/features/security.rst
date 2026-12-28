@@ -239,3 +239,20 @@ Alternatively, an already existing certificate can be provided to be used for al
 Then, :ref:`configure <configuration-dtls>` the path to ``cert+key.pem``.
 
 Setting a custom certificate for DTLS is needed, for example, for situations where you have to manage multiple media servers and want to make sure that all of them use the same certificate for their connections. Some browsers, such as Firefox, require this in order to allow multiple WebRTC connections from the same tab to different KMS instances.
+
+
+
+.. _features-security-kms-dtls-verification:
+
+Verification of the remote certificate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+During the DTLS handshake, the remote peer presents its certificate. Kurento Media Server verifies that this certificate matches one of the fingerprints of the most preferred hash function offered in the ``a=fingerprint`` attributes of the remote SDP Offer or Answer (:rfc:`8842`, :rfc:`8122`), as WebRTC requires. The fingerprints that use other hash functions are not looked at. The attributes of the media section are used; if the media section has none, the ones of the session section are used instead. Hash functions supported, from the most to the least preferred: ``sha-256``, ``sha-384``, ``sha-512``, ``sha-224`` and ``sha-1``; the hexadecimal digits are compared ignoring case.
+
+If the certificate does not match any of the fingerprints, or if the only fingerprints that the SDP announces use an unsupported hash function (such as ``md5``), the connection is rejected: the endpoint emits a ``DtlsConnectionStateChange`` event with the state ``FAILED``, and no media or data channel messages are sent or received through that connection.
+
+For compatibility with older clients, a remote SDP that has no ``a=fingerprint`` attribute at all is accepted without verifying the certificate of the peer, and a warning is written to the Kurento log. Applications should always include the fingerprint in the SDP that they send to Kurento; web browsers do.
+
+.. note::
+
+   The certificate is verified when the DTLS connection is established, and again only when a new SDP arrives for the same connection. Kurento does not support live renegotiation of a connection that is already established.

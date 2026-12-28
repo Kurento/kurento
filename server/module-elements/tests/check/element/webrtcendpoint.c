@@ -28,6 +28,9 @@
 #include <nice/interfaces.h>
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 /* Every test runs in a forked process that ends with exit(). Among the exit
  * handlers there is GStreamer's gst_deinit(), registered by gst_check_init()
@@ -2908,6 +2911,897 @@ GST_START_TEST (offerer_is_ice_controlling)
 }
 GST_END_TEST
 
+/* Remote DTLS certificate verification.
+ *
+ * An endpoint must only accept a DTLS peer whose certificate matches one of
+ * the a=fingerprint attributes of the remote SDP (a remote SDP without any
+ * fingerprint is accepted, as it always was). The tests below tamper the
+ * fingerprints of the SDP that one endpoint receives, and check that the
+ * endpoint refuses the DTLS connection (state FAILED) and that no media flows
+ * in either direction, while valid fingerprints keep working. */
+typedef enum
+{
+  FP_KEEP,                      /* Untouched */
+  FP_WRONG,                     /* Replaced by a fingerprint of another certificate */
+  FP_MISSING,                   /* Removed */
+  FP_WRONG_THEN_REAL,           /* Wrong fingerprint first, the real one second */
+  FP_LOWERCASE,                 /* Real fingerprint with lowercase hex digits */
+  FP_SESSION_WRONG_EXTRA,       /* Real in the media, plus a wrong one in the session */
+  FP_WRONG_MEDIA_REAL_SESSION,  /* Wrong in the media, plus the real one in the session */
+  FP_FIRST_MEDIA_ONLY_REAL,     /* Real in the first media, none in the others */
+  FP_FIRST_MEDIA_ONLY_WRONG,    /* Wrong in the first media, none in the others */
+  FP_LAST_MEDIA_ONLY_REAL,      /* Real only in the last media */
+  FP_LAST_MEDIA_ONLY_WRONG,     /* Wrong only in the last media */
+  /* The following ones need the certificate of the endpoints to be known
+   * (fingerprint_test_pem): they replace the fingerprints of all the medias
+   * by ones with several hash functions */
+  FP_SHA256_WRONG_SHA384_512_REAL,
+  FP_SHA384_REAL_ONLY,
+  FP_SHA256_REAL_SHA512_WRONG
+} FingerprintMode;
+
+/* If set, both endpoints of the check use this certificate */
+static const gchar *fingerprint_test_pem = NULL;
+
+/* "<hash> <HEX:HEX...>" of the certificate in 'pem', for a hash function */
+static gchar *
+fingerprint_of_pem (const gchar * pem, const gchar * hash_name,
+    const EVP_MD * md)
+{
+  BIO *bio = BIO_new_mem_buf (pem, -1);
+  X509 *cert = PEM_read_bio_X509 (bio, NULL, NULL, NULL);
+  guchar digest[EVP_MAX_MD_SIZE];
+  guint len = 0, i;
+  GString *str;
+
+  fail_unless (cert != NULL);
+  fail_unless (X509_digest (cert, md, digest, &len) == 1);
+  str = g_string_new (hash_name);
+  g_string_append_c (str, ' ');
+  for (i = 0; i < len; i++) {
+    g_string_append_printf (str, i == 0 ? "%02X" : ":%02X", digest[i]);
+  }
+  X509_free (cert);
+  BIO_free (bio);
+
+  return g_string_free (str, FALSE);
+}
+
+typedef struct _FingerprintTestData
+{
+  GMainLoop *loop;
+  gint offerer_rx, answerer_rx;
+  gint offerer_failed, answerer_failed;
+  gint offerer_connected, answerer_connected;
+  gboolean expect_connected;
+  /* The endpoint that must reject its peer, and the number of its streams
+   * that must be reported as failed */
+  gboolean rejecter_is_answerer;
+  guint min_failed_streams;
+  GHashTable *offerer_failed_streams, *answerer_failed_streams;
+  GMutex streams_lock;
+} FingerprintTestData;
+
+static void
+fingerprint_hand_off (GstElement * fakesink, GstBuffer * buf, GstPad * pad,
+    gpointer data)
+{
+  gint *counter = data;
+
+  g_atomic_int_inc (counter);
+}
+
+static void
+fingerprint_dtls_state_cb (GstElement * self, gchar * sess_id,
+    gchar * stream_id, gchar * component, gchar * connection_id, guint state,
+    gpointer data)
+{
+  /* Values of GstDtlsConnectionState */
+  gint *counter = NULL;
+  gpointer *p = data;
+
+  if (state == 2) {
+    counter = p[0];
+  } else if (state == 4) {
+    counter = p[1];
+  }
+
+  if (counter != NULL) {
+    g_atomic_int_inc (counter);
+  }
+
+  /* Which streams (connections) failed */
+  if (state == 2 && p[2] != NULL) {
+    g_mutex_lock (p[3]);
+    g_hash_table_add (p[2], g_strdup (stream_id));
+    g_mutex_unlock (p[3]);
+  }
+}
+
+static gchar *
+fingerprint_wrong_value (const gchar * attr_val)
+{
+  /* "<algorithm> <HEX:HEX:...>": keep the algorithm and the length but change
+   * every digit */
+  gchar *out = g_strdup (attr_val);
+  gchar *sp = strchr (out, ' ');
+  gchar *c;
+
+  fail_unless (sp != NULL);
+  for (c = sp + 1; *c != '\0'; c++) {
+    if (*c != ':') {
+      *c = (*c == 'A') ? 'B' : 'A';
+    }
+  }
+
+  return out;
+}
+
+static gchar *
+fingerprint_lowercase_value (const gchar * attr_val)
+{
+  gchar *out = g_strdup (attr_val);
+  gchar *sp = strchr (out, ' ');
+  gchar *c;
+
+  fail_unless (sp != NULL);
+  for (c = sp + 1; *c != '\0'; c++) {
+    *c = g_ascii_tolower (*c);
+  }
+
+  return out;
+}
+
+/* Rewrites the fingerprint attributes of the session and of all the medias */
+static void fingerprint_mangle (GstSDPMessage * sdp, FingerprintMode mode);
+
+static void
+fingerprint_mangle (GstSDPMessage * sdp, FingerprintMode mode)
+{
+  guint i, m, found = 0;
+
+  if (mode == FP_KEEP) {
+    return;
+  }
+
+  if (mode == FP_SHA256_WRONG_SHA384_512_REAL || mode == FP_SHA384_REAL_ONLY ||
+      mode == FP_SHA256_REAL_SHA512_WRONG) {
+    gchar *fps[3] = { NULL, };
+    guint n = 0;
+    gchar *r256, *r384, *r512;
+
+    fail_unless (fingerprint_test_pem != NULL);
+    r256 = fingerprint_of_pem (fingerprint_test_pem, "sha-256", EVP_sha256 ());
+    r384 = fingerprint_of_pem (fingerprint_test_pem, "sha-384", EVP_sha384 ());
+    r512 = fingerprint_of_pem (fingerprint_test_pem, "sha-512", EVP_sha512 ());
+
+    if (mode == FP_SHA256_WRONG_SHA384_512_REAL) {
+      fps[n++] = fingerprint_wrong_value (r256);
+      fps[n++] = g_strdup (r384);
+      fps[n++] = g_strdup (r512);
+    } else if (mode == FP_SHA384_REAL_ONLY) {
+      fps[n++] = g_strdup (r384);
+    } else {
+      fps[n++] = g_strdup (r256);
+      fps[n++] = fingerprint_wrong_value (r512);
+    }
+
+    /* Sanity check: the SDP announced the sha-256 of that certificate */
+    for (m = 0; m < gst_sdp_message_medias_len (sdp); m++) {
+      GstSDPMedia *media = (GstSDPMedia *) gst_sdp_message_get_media (sdp, m);
+      const gchar *orig = gst_sdp_media_get_attribute_val (media,
+          "fingerprint");
+
+      fail_unless (orig == NULL || g_ascii_strcasecmp (orig, r256) == 0,
+          "The endpoint does not use the expected certificate");
+
+      for (i = gst_sdp_media_attributes_len (media); i > 0; i--) {
+        const GstSDPAttribute *attr = gst_sdp_media_get_attribute (media,
+            i - 1);
+
+        if (g_strcmp0 (attr->key, "fingerprint") == 0) {
+          fail_unless (gst_sdp_media_remove_attribute (media, i - 1)
+              == GST_SDP_OK);
+        }
+      }
+      for (i = 0; i < n; i++) {
+        gst_sdp_media_add_attribute (media, "fingerprint", fps[i]);
+      }
+    }
+
+    for (i = 0; i < n; i++) {
+      g_free (fps[i]);
+    }
+    g_free (r256);
+    g_free (r384);
+    g_free (r512);
+    return;
+  }
+
+  if (mode == FP_LAST_MEDIA_ONLY_REAL || mode == FP_LAST_MEDIA_ONLY_WRONG) {
+    gchar *real = NULL, *val;
+    GstSDPMedia *last;
+
+    for (m = 0; m < gst_sdp_message_medias_len (sdp); m++) {
+      GstSDPMedia *media = (GstSDPMedia *) gst_sdp_message_get_media (sdp, m);
+
+      for (i = gst_sdp_media_attributes_len (media); i > 0; i--) {
+        const GstSDPAttribute *attr = gst_sdp_media_get_attribute (media,
+            i - 1);
+
+        if (g_strcmp0 (attr->key, "fingerprint") == 0) {
+          if (real == NULL) {
+            real = g_strdup (attr->value);
+          }
+          fail_unless (gst_sdp_media_remove_attribute (media, i - 1)
+              == GST_SDP_OK);
+        }
+      }
+    }
+    fail_unless (real != NULL && gst_sdp_message_medias_len (sdp) > 1);
+
+    val = (mode == FP_LAST_MEDIA_ONLY_WRONG) ?
+        fingerprint_wrong_value (real) : g_strdup (real);
+    last = (GstSDPMedia *) gst_sdp_message_get_media (sdp,
+        gst_sdp_message_medias_len (sdp) - 1);
+    gst_sdp_media_add_attribute (last, "fingerprint", val);
+    g_free (val);
+    g_free (real);
+    return;
+  }
+
+  if (mode == FP_FIRST_MEDIA_ONLY_REAL || mode == FP_FIRST_MEDIA_ONLY_WRONG) {
+    for (m = 1; m < gst_sdp_message_medias_len (sdp); m++) {
+      GstSDPMedia *media = (GstSDPMedia *) gst_sdp_message_get_media (sdp, m);
+
+      for (i = gst_sdp_media_attributes_len (media); i > 0; i--) {
+        const GstSDPAttribute *attr = gst_sdp_media_get_attribute (media,
+            i - 1);
+
+        if (g_strcmp0 (attr->key, "fingerprint") == 0) {
+          fail_unless (gst_sdp_media_remove_attribute (media, i - 1)
+              == GST_SDP_OK);
+        }
+      }
+    }
+
+    if (mode == FP_FIRST_MEDIA_ONLY_WRONG) {
+      fingerprint_mangle (sdp, FP_WRONG);
+    }
+    return;
+  }
+
+  if (mode == FP_SESSION_WRONG_EXTRA || mode == FP_WRONG_MEDIA_REAL_SESSION) {
+    const gchar *real = NULL;
+    gchar *val, *wrong;
+
+    for (m = 0; m < gst_sdp_message_medias_len (sdp) && real == NULL; m++) {
+      real = gst_sdp_media_get_attribute_val (gst_sdp_message_get_media (sdp,
+              m), "fingerprint");
+    }
+    fail_unless (real != NULL, "No media level fingerprint in the SDP");
+    val = g_strdup (real);
+
+    if (mode == FP_SESSION_WRONG_EXTRA) {
+      wrong = fingerprint_wrong_value (val);
+      gst_sdp_message_add_attribute (sdp, "fingerprint", wrong);
+      g_free (wrong);
+    } else {
+      fingerprint_mangle (sdp, FP_WRONG);
+      gst_sdp_message_add_attribute (sdp, "fingerprint", val);
+    }
+    g_free (val);
+    return;
+  }
+
+  /* Session level */
+  for (i = gst_sdp_message_attributes_len (sdp); i > 0; i--) {
+    const GstSDPAttribute *attr = gst_sdp_message_get_attribute (sdp, i - 1);
+    gchar *val, *wrong;
+
+    if (g_strcmp0 (attr->key, "fingerprint") != 0) {
+      continue;
+    }
+
+    found++;
+    val = g_strdup (attr->value);
+    fail_unless (gst_sdp_message_remove_attribute (sdp, i - 1) == GST_SDP_OK);
+
+    switch (mode) {
+      case FP_WRONG:
+        wrong = fingerprint_wrong_value (val);
+        gst_sdp_message_add_attribute (sdp, "fingerprint", wrong);
+        g_free (wrong);
+        break;
+      case FP_WRONG_THEN_REAL:
+        wrong = fingerprint_wrong_value (val);
+        gst_sdp_message_add_attribute (sdp, "fingerprint", wrong);
+        gst_sdp_message_add_attribute (sdp, "fingerprint", val);
+        g_free (wrong);
+        break;
+      case FP_LOWERCASE:
+        wrong = fingerprint_lowercase_value (val);
+        gst_sdp_message_add_attribute (sdp, "fingerprint", wrong);
+        g_free (wrong);
+        break;
+      default:
+        break;
+    }
+    g_free (val);
+  }
+
+  /* Media level */
+  for (m = 0; m < gst_sdp_message_medias_len (sdp); m++) {
+    GstSDPMedia *media = (GstSDPMedia *) gst_sdp_message_get_media (sdp, m);
+
+    for (i = gst_sdp_media_attributes_len (media); i > 0; i--) {
+      const GstSDPAttribute *attr = gst_sdp_media_get_attribute (media, i - 1);
+      gchar *val, *wrong;
+
+      if (g_strcmp0 (attr->key, "fingerprint") != 0) {
+        continue;
+      }
+
+      found++;
+      val = g_strdup (attr->value);
+      fail_unless (gst_sdp_media_remove_attribute (media, i - 1) == GST_SDP_OK);
+
+      switch (mode) {
+        case FP_WRONG:
+          wrong = fingerprint_wrong_value (val);
+          gst_sdp_media_add_attribute (media, "fingerprint", wrong);
+          g_free (wrong);
+          break;
+        case FP_WRONG_THEN_REAL:
+          wrong = fingerprint_wrong_value (val);
+          gst_sdp_media_add_attribute (media, "fingerprint", wrong);
+          gst_sdp_media_add_attribute (media, "fingerprint", val);
+          g_free (wrong);
+          break;
+        case FP_LOWERCASE:
+          wrong = fingerprint_lowercase_value (val);
+          gst_sdp_media_add_attribute (media, "fingerprint", wrong);
+          g_free (wrong);
+          break;
+        default:
+          break;
+      }
+      g_free (val);
+    }
+  }
+
+  fail_unless (found > 0, "The SDP has no fingerprint attribute to tamper");
+}
+
+static gboolean
+fingerprint_timeout_cb (gpointer data)
+{
+  g_main_loop_quit (data);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+fingerprint_poll_cb (gpointer data)
+{
+  FingerprintTestData *d = data;
+
+  if (d->expect_connected) {
+    /* Done when media has flowed in both directions */
+    if (g_atomic_int_get (&d->offerer_rx) >= 3 &&
+        g_atomic_int_get (&d->answerer_rx) >= 3) {
+      g_main_loop_quit (d->loop);
+      return G_SOURCE_REMOVE;
+    }
+  } else {
+    /* Done when all the streams of the rejecter have failed, or when media
+     * leaks through anyway */
+    guint failed_streams;
+
+    g_mutex_lock (&d->streams_lock);
+    failed_streams = g_hash_table_size (d->rejecter_is_answerer ?
+        d->answerer_failed_streams : d->offerer_failed_streams);
+    g_mutex_unlock (&d->streams_lock);
+
+    if (failed_streams >= d->min_failed_streams ||
+        g_atomic_int_get (&d->offerer_rx) +
+        g_atomic_int_get (&d->answerer_rx) > 0) {
+      g_main_loop_quit (d->loop);
+      return G_SOURCE_REMOVE;
+    }
+  }
+
+  return G_SOURCE_CONTINUE;
+}
+
+/* The endpoint that receives the tampered SDP is the one that must reject the
+ * peer: the offerer when the answer is tampered, the answerer otherwise.
+ * Both endpoints send audio to each other. */
+static void
+test_dtls_peer_fingerprint_medias (FingerprintMode offer_mode,
+    FingerprintMode answer_mode, gboolean expect_connected, gboolean bundle,
+    gboolean with_video, gboolean answerer_video, guint min_failed_streams)
+{
+  GArray *audio_codecs_array;
+  gchar *audio_codecs[] = { (gchar *) "PCMU/8000", NULL };
+  gchar *video_codecs[] = { (gchar *) "VP8/90000", NULL };
+  FingerprintTestData data = { 0, };
+  gpointer offerer_state_data[4];
+  gpointer answerer_state_data[4];
+  GMainLoop *loop = g_main_loop_new (NULL, TRUE);
+  gchar *offerer_sess_id, *answerer_sess_id;
+  OnIceCandidateData offerer_cand_data, answerer_cand_data;
+  GstSDPMessage *offer, *answer;
+  GstElement *pipeline = gst_pipeline_new (NULL);
+  GstElement *src_offerer = gst_element_factory_make ("audiotestsrc", NULL);
+  GstElement *src_answerer = gst_element_factory_make ("audiotestsrc", NULL);
+  GstElement *caps_offerer = gst_element_factory_make ("capsfilter", NULL);
+  GstElement *caps_answerer = gst_element_factory_make ("capsfilter", NULL);
+  GstElement *enc_offerer = gst_element_factory_make ("mulawenc", NULL);
+  GstElement *enc_answerer = gst_element_factory_make ("mulawenc", NULL);
+  GstElement *offerer = gst_element_factory_make ("webrtcendpoint", NULL);
+  GstElement *answerer = gst_element_factory_make ("webrtcendpoint", NULL);
+  GstElement *sink_offerer = gst_element_factory_make ("fakesink", NULL);
+  GstElement *sink_answerer = gst_element_factory_make ("fakesink", NULL);
+  GstCaps *caps;
+  GstBus *bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
+  gboolean ret, answer_ok;
+  guint timeout_id;
+  gboolean rejecter_is_answerer;
+
+  data.loop = loop;
+  if (fingerprint_test_pem != NULL) {
+    g_object_set (offerer, "pem-certificate", fingerprint_test_pem, NULL);
+    g_object_set (answerer, "pem-certificate", fingerprint_test_pem, NULL);
+  }
+
+  data.expect_connected = expect_connected;
+  data.rejecter_is_answerer = (offer_mode != FP_KEEP);
+  data.min_failed_streams = min_failed_streams;
+  g_mutex_init (&data.streams_lock);
+  data.offerer_failed_streams = g_hash_table_new_full (g_str_hash,
+      g_str_equal, g_free, NULL);
+  data.answerer_failed_streams = g_hash_table_new_full (g_str_hash,
+      g_str_equal, g_free, NULL);
+  offerer_state_data[0] = &data.offerer_failed;
+  offerer_state_data[1] = &data.offerer_connected;
+  offerer_state_data[2] = data.offerer_failed_streams;
+  offerer_state_data[3] = &data.streams_lock;
+  answerer_state_data[0] = &data.answerer_failed;
+  answerer_state_data[1] = &data.answerer_connected;
+  answerer_state_data[2] = data.answerer_failed_streams;
+  answerer_state_data[3] = &data.streams_lock;
+
+  gst_bus_add_signal_watch (bus);
+  g_signal_connect (bus, "message", G_CALLBACK (bus_msg), pipeline);
+
+  audio_codecs_array = create_codecs_array (audio_codecs);
+  g_object_set (offerer, "num-audio-medias", 1, "audio-codecs",
+      g_array_ref (audio_codecs_array), "num-video-medias", with_video ? 1 : 0,
+      "bundle", bundle, NULL);
+  g_object_set (answerer, "num-audio-medias", 1, "audio-codecs",
+      g_array_ref (audio_codecs_array), "num-video-medias",
+      answerer_video ? 1 : 0, NULL);
+  g_array_unref (audio_codecs_array);
+  if (with_video) {
+    /* A second media, which carries no stream, to have two of them */
+    GArray *video_codecs_array = create_codecs_array (video_codecs);
+
+    g_object_set (offerer, "video-codecs", g_array_ref (video_codecs_array),
+        NULL);
+    if (answerer_video) {
+      g_object_set (answerer, "video-codecs", g_array_ref (video_codecs_array),
+          NULL);
+    }
+    g_array_unref (video_codecs_array);
+  }
+
+  g_signal_emit_by_name (offerer, "create-session", &offerer_sess_id);
+  g_signal_emit_by_name (answerer, "create-session", &answerer_sess_id);
+
+  offerer_cand_data.peer = answerer;
+  offerer_cand_data.peer_sess_id = answerer_sess_id;
+  g_signal_connect (G_OBJECT (offerer), "on-ice-candidate",
+      G_CALLBACK (on_ice_candidate), &offerer_cand_data);
+  answerer_cand_data.peer = offerer;
+  answerer_cand_data.peer_sess_id = offerer_sess_id;
+  g_signal_connect (G_OBJECT (answerer), "on-ice-candidate",
+      G_CALLBACK (on_ice_candidate), &answerer_cand_data);
+
+  g_signal_connect (offerer, "on-dtls-connection-state-changed",
+      G_CALLBACK (fingerprint_dtls_state_cb), offerer_state_data);
+  g_signal_connect (answerer, "on-dtls-connection-state-changed",
+      G_CALLBACK (fingerprint_dtls_state_cb), answerer_state_data);
+
+  g_object_set (sink_offerer, "signal-handoffs", TRUE, NULL);
+  g_signal_connect (sink_offerer, "handoff",
+      G_CALLBACK (fingerprint_hand_off), &data.offerer_rx);
+  g_object_set (sink_answerer, "signal-handoffs", TRUE, NULL);
+  g_signal_connect (sink_answerer, "handoff",
+      G_CALLBACK (fingerprint_hand_off), &data.answerer_rx);
+
+  g_object_set (src_offerer, "is-live", TRUE, NULL);
+  g_object_set (src_answerer, "is-live", TRUE, NULL);
+  caps = gst_caps_new_simple ("audio/x-raw", "rate", G_TYPE_INT, 8000, NULL);
+  g_object_set (caps_offerer, "caps", caps, NULL);
+  g_object_set (caps_answerer, "caps", caps, NULL);
+  gst_caps_unref (caps);
+
+  gst_bin_add (GST_BIN (pipeline), offerer);
+  connect_sink_async (offerer, src_offerer, enc_offerer, caps_offerer,
+      pipeline, SINK_AUDIO_STREAM);
+  gst_bin_add (GST_BIN (pipeline), answerer);
+  connect_sink_async (answerer, src_answerer, enc_answerer, caps_answerer,
+      pipeline, SINK_AUDIO_STREAM);
+
+  gst_element_set_state (pipeline, GST_STATE_PLAYING);
+
+  g_signal_emit_by_name (offerer, "generate-offer", offerer_sess_id, &offer);
+  fail_unless (offer != NULL);
+  fingerprint_mangle (offer, offer_mode);
+
+  g_signal_emit_by_name (answerer, "process-offer", answerer_sess_id, offer,
+      &answer);
+  fail_unless (answer != NULL);
+  fingerprint_mangle (answer, answer_mode);
+
+  g_signal_emit_by_name (offerer, "process-answer", offerer_sess_id, answer,
+      &answer_ok);
+  fail_unless (answer_ok);
+  gst_sdp_message_free (offer);
+  gst_sdp_message_free (answer);
+
+  g_signal_emit_by_name (offerer, "gather-candidates", offerer_sess_id, &ret);
+  fail_unless (ret);
+  g_signal_emit_by_name (answerer, "gather-candidates", answerer_sess_id, &ret);
+  fail_unless (ret);
+
+  gst_bin_add_many (GST_BIN (pipeline), sink_offerer, sink_answerer, NULL);
+  g_signal_connect (offerer, "pad-added",
+      G_CALLBACK (connect_sink_on_srcpad_added), NULL);
+  g_signal_connect (answerer, "pad-added",
+      G_CALLBACK (connect_sink_on_srcpad_added), NULL);
+  g_object_set_qdata (G_OBJECT (offerer), audio_sink_quark (), sink_offerer);
+  fail_unless (kms_element_request_srcpad (offerer,
+          KMS_ELEMENT_PAD_TYPE_AUDIO));
+  g_object_set_qdata (G_OBJECT (answerer), audio_sink_quark (), sink_answerer);
+  fail_unless (kms_element_request_srcpad (answerer,
+          KMS_ELEMENT_PAD_TYPE_AUDIO));
+
+  g_timeout_add (100, fingerprint_poll_cb, &data);
+  /* Global timeout */
+  timeout_id = g_timeout_add_seconds (expect_connected ? 40 : 15,
+      fingerprint_timeout_cb, loop);
+  g_main_loop_run (loop);
+  g_source_remove (timeout_id);
+
+  if (!expect_connected) {
+    /* Give the media a chance to leak, in any direction */
+    g_timeout_add (2500, fingerprint_timeout_cb, loop);
+    g_main_loop_run (loop);
+  }
+
+  rejecter_is_answerer = data.rejecter_is_answerer;
+
+  if (expect_connected) {
+    fail_unless (g_atomic_int_get (&data.offerer_failed) == 0 &&
+        g_atomic_int_get (&data.answerer_failed) == 0,
+        "Unexpected failed DTLS connection");
+    fail_unless (g_atomic_int_get (&data.offerer_connected) > 0 &&
+        g_atomic_int_get (&data.answerer_connected) > 0,
+        "DTLS did not connect");
+    fail_unless (g_atomic_int_get (&data.offerer_rx) >= 3 &&
+        g_atomic_int_get (&data.answerer_rx) >= 3,
+        "Media did not flow (offerer rx %d, answerer rx %d)",
+        data.offerer_rx, data.answerer_rx);
+  } else {
+    gint rejecter_failed = rejecter_is_answerer ?
+        g_atomic_int_get (&data.answerer_failed) :
+        g_atomic_int_get (&data.offerer_failed);
+    guint failed_streams;
+    gint rejecter_connected = rejecter_is_answerer ?
+        g_atomic_int_get (&data.answerer_connected) :
+        g_atomic_int_get (&data.offerer_connected);
+
+    fail_unless (g_atomic_int_get (&data.offerer_rx) == 0 &&
+        g_atomic_int_get (&data.answerer_rx) == 0,
+        "Media flowed although the DTLS peer must be rejected "
+        "(offerer rx %d, answerer rx %d)", data.offerer_rx, data.answerer_rx);
+    g_mutex_lock (&data.streams_lock);
+    failed_streams = g_hash_table_size (rejecter_is_answerer ?
+        data.answerer_failed_streams : data.offerer_failed_streams);
+    g_mutex_unlock (&data.streams_lock);
+
+    fail_unless (rejecter_failed > 0 && failed_streams >= min_failed_streams,
+        "The DTLS connections were not reported as failed (%u streams, at "
+        "least %u expected)", failed_streams, min_failed_streams);
+    fail_unless (rejecter_connected == 0,
+        "The DTLS connection was reported as connected");
+  }
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  gst_bus_remove_signal_watch (bus);
+  g_object_unref (bus);
+  g_object_unref (pipeline);
+  g_main_loop_unref (loop);
+  g_free (offerer_sess_id);
+  g_free (answerer_sess_id);
+}
+
+static void
+test_dtls_peer_fingerprint (FingerprintMode offer_mode,
+    FingerprintMode answer_mode, gboolean expect_connected, gboolean bundle)
+{
+  test_dtls_peer_fingerprint_medias (offer_mode, answer_mode, expect_connected,
+      bundle, FALSE, FALSE, 1);
+}
+
+GST_START_TEST (test_dtls_fingerprint_match)
+{
+  test_dtls_peer_fingerprint (FP_KEEP, FP_KEEP, TRUE, FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_match_lowercase)
+{
+  test_dtls_peer_fingerprint (FP_LOWERCASE, FP_LOWERCASE, TRUE, FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_any_of_several)
+{
+  test_dtls_peer_fingerprint (FP_WRONG_THEN_REAL, FP_WRONG_THEN_REAL, TRUE,
+      FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_mismatch_in_offer)
+{
+  /* The answerer receives a fingerprint that is not its peer's */
+  test_dtls_peer_fingerprint (FP_WRONG, FP_KEEP, FALSE, FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_bundle)
+{
+  test_dtls_peer_fingerprint (FP_KEEP, FP_KEEP, TRUE, TRUE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_mismatch_bundle)
+{
+  test_dtls_peer_fingerprint (FP_WRONG, FP_KEEP, FALSE, TRUE);
+  test_dtls_peer_fingerprint (FP_KEEP, FP_WRONG, FALSE, TRUE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_media_over_session)
+{
+  /* The fingerprints of the session are ignored when the media has its own */
+  test_dtls_peer_fingerprint (FP_SESSION_WRONG_EXTRA, FP_SESSION_WRONG_EXTRA,
+      TRUE, FALSE);
+  test_dtls_peer_fingerprint (FP_WRONG_MEDIA_REAL_SESSION, FP_KEEP, FALSE,
+      FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_bundle_one_media_only)
+{
+  /* The SDP has a fingerprint, so the connection is verified even if the
+   * media that decides has none: in the first case it is the first media of
+   * the offer, in the second one the only media with a fingerprint is the
+   * video of the answer, that the answerer rejects (it has no video), so
+   * the bundled audio has none of its own */
+  test_dtls_peer_fingerprint_medias (FP_FIRST_MEDIA_ONLY_REAL, FP_KEEP, TRUE,
+      TRUE, TRUE, TRUE, 1);
+  test_dtls_peer_fingerprint_medias (FP_FIRST_MEDIA_ONLY_WRONG, FP_KEEP,
+      FALSE, TRUE, TRUE, TRUE, 1);
+  test_dtls_peer_fingerprint_medias (FP_KEEP, FP_LAST_MEDIA_ONLY_REAL, TRUE,
+      TRUE, TRUE, FALSE, 1);
+  test_dtls_peer_fingerprint_medias (FP_KEEP, FP_LAST_MEDIA_ONLY_WRONG, FALSE,
+      TRUE, TRUE, FALSE, 1);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_no_bundle_one_media_only)
+{
+  /* Two connections: the one of the media without fingerprint is verified
+   * too, with the one of the SDP. Both are reported as failed. */
+  test_dtls_peer_fingerprint_medias (FP_FIRST_MEDIA_ONLY_WRONG, FP_KEEP,
+      FALSE, FALSE, TRUE, TRUE, 2);
+}
+GST_END_TEST
+
+/* RFC 8122, section 5.1: only the fingerprints of the most preferred hash
+ * function that the peer offers are considered */
+GST_START_TEST (test_dtls_fingerprint_preferred_hash)
+{
+  fingerprint_test_pem = rsa_pem;
+  /* A wrong sha-256 is not rescued by the right sha-384 and sha-512 */
+  test_dtls_peer_fingerprint (FP_SHA256_WRONG_SHA384_512_REAL, FP_KEEP, FALSE,
+      FALSE);
+  /* Without sha-256, the most preferred one is the right sha-384 */
+  test_dtls_peer_fingerprint (FP_SHA384_REAL_ONLY, FP_KEEP, TRUE, FALSE);
+  /* The sha-512 is not even looked at when the sha-256 is right */
+  test_dtls_peer_fingerprint (FP_SHA256_REAL_SHA512_WRONG, FP_KEEP, TRUE,
+      FALSE);
+  fingerprint_test_pem = NULL;
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_mismatch_in_answer)
+{
+  /* The offerer receives a fingerprint that is not its peer's */
+  test_dtls_peer_fingerprint (FP_KEEP, FP_WRONG, FALSE, FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_missing_in_offer)
+{
+  /* Backwards compatibility: without fingerprints the peer is not verified */
+  test_dtls_peer_fingerprint (FP_MISSING, FP_KEEP, TRUE, FALSE);
+}
+GST_END_TEST
+
+GST_START_TEST (test_dtls_fingerprint_missing_in_answer)
+{
+  test_dtls_peer_fingerprint (FP_KEEP, FP_MISSING, TRUE, FALSE);
+}
+GST_END_TEST
+
+/* Data channels: the receiver gets an offer with a fingerprint that is not
+ * its peer's, so the DTLS-SCTP association must be refused and no data may
+ * reach it. */
+typedef struct _DcFingerprintData
+{
+  GstElement *pipeline;
+  GMainLoop *loop;
+  gint rx, failed, connected;
+} DcFingerprintData;
+
+static void
+dc_fingerprint_receiver_pad_added (GstElement * element, GstPad * new_pad,
+    gpointer user_data)
+{
+  DcFingerprintData *d = user_data;
+  GstElement *fakesink;
+  GstPad *sink_pad;
+
+  if (GST_PAD_IS_SINK (new_pad)) {
+    return;
+  }
+
+  fakesink = gst_element_factory_make ("fakesink", NULL);
+  g_object_set (G_OBJECT (fakesink), "sync", FALSE, "async", FALSE,
+      "signal-handoffs", TRUE, NULL);
+  g_signal_connect (fakesink, "handoff", G_CALLBACK (fingerprint_hand_off),
+      &d->rx);
+  gst_bin_add (GST_BIN (d->pipeline), fakesink);
+  sink_pad = gst_element_get_static_pad (fakesink, "sink");
+  fail_unless (gst_pad_link (new_pad, sink_pad) == GST_PAD_LINK_OK);
+  g_object_unref (sink_pad);
+  gst_element_sync_state_with_parent (fakesink);
+}
+
+static gboolean
+dc_fingerprint_poll_cb (gpointer data)
+{
+  DcFingerprintData *d = data;
+
+  if (g_atomic_int_get (&d->failed) > 0 || g_atomic_int_get (&d->rx) > 0) {
+    g_main_loop_quit (d->loop);
+    return G_SOURCE_REMOVE;
+  }
+
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+test_data_channel_fingerprint_mismatch (gboolean bundle)
+{
+  DcFingerprintData data = { 0, };
+  gpointer state_data[4] = { &data.failed, &data.connected, NULL, NULL };
+  gchar *sender_sess_id, *receiver_sess_id, *padname = NULL;
+  OnIceCandidateData sender_cand_data, receiver_cand_data;
+  GstElement *sender = gst_element_factory_make ("webrtcendpoint", NULL);
+  GstElement *receiver = gst_element_factory_make ("webrtcendpoint", NULL);
+  GstSDPMessage *offer = NULL, *answer = NULL;
+  GMainLoop *loop = g_main_loop_new (NULL, TRUE);
+  GstElement *pipeline = gst_pipeline_new (NULL);
+  GstBus *bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
+  gboolean ret, answer_ok;
+  guint timeout_id;
+
+  data.pipeline = pipeline;
+  data.loop = loop;
+
+  gst_bus_add_signal_watch (bus);
+  g_signal_connect (bus, "message", G_CALLBACK (bus_msg), pipeline);
+  g_signal_connect (sender, "data-session-established",
+      G_CALLBACK (data_session_established_cb), NULL);
+  g_signal_connect (receiver, "on-dtls-connection-state-changed",
+      G_CALLBACK (fingerprint_dtls_state_cb), state_data);
+
+  g_signal_emit_by_name (sender, "create-session", &sender_sess_id);
+  g_signal_emit_by_name (receiver, "create-session", &receiver_sess_id);
+
+  sender_cand_data.peer = receiver;
+  sender_cand_data.peer_sess_id = receiver_sess_id;
+  g_signal_connect (G_OBJECT (sender), "on-ice-candidate",
+      G_CALLBACK (on_ice_candidate), &sender_cand_data);
+  receiver_cand_data.peer = sender;
+  receiver_cand_data.peer_sess_id = sender_sess_id;
+  g_signal_connect (G_OBJECT (receiver), "on-ice-candidate",
+      G_CALLBACK (on_ice_candidate), &receiver_cand_data);
+
+  g_object_set (sender, "use-data-channels", TRUE, NULL);
+  g_object_set (receiver, "use-data-channels", TRUE, NULL);
+
+  gst_bin_add_many (GST_BIN (pipeline), sender, receiver, NULL);
+  gst_element_set_state (pipeline, GST_STATE_PLAYING);
+
+  g_object_set (sender, "bundle", bundle, "num-audio-medias", 0,
+      "num-video-medias", 0, NULL);
+  g_object_set (receiver, "num-audio-medias", 0, "num-video-medias", 0, NULL);
+
+  g_signal_connect (sender, "pad-added", G_CALLBACK (webrtc_sender_pad_added),
+      pipeline);
+  g_signal_connect (receiver, "pad-added",
+      G_CALLBACK (dc_fingerprint_receiver_pad_added), &data);
+
+  g_signal_emit_by_name (receiver, "request-new-pad",
+      KMS_ELEMENT_PAD_TYPE_DATA, NULL, GST_PAD_SRC, &padname);
+  fail_if (padname == NULL);
+  g_free (padname);
+
+  g_signal_emit_by_name (sender, "generate-offer", sender_sess_id, &offer);
+  fail_unless (offer != NULL);
+  fingerprint_mangle (offer, FP_WRONG);
+  g_signal_emit_by_name (receiver, "process-offer", receiver_sess_id, offer,
+      &answer);
+  fail_unless (answer != NULL);
+  g_signal_emit_by_name (sender, "process-answer", sender_sess_id, answer,
+      &answer_ok);
+  fail_unless (answer_ok);
+  gst_sdp_message_free (offer);
+  gst_sdp_message_free (answer);
+
+  g_signal_emit_by_name (sender, "gather-candidates", sender_sess_id, &ret);
+  fail_unless (ret);
+  g_signal_emit_by_name (receiver, "gather-candidates", receiver_sess_id, &ret);
+  fail_unless (ret);
+
+  g_timeout_add (100, dc_fingerprint_poll_cb, &data);
+  timeout_id = g_timeout_add_seconds (15, fingerprint_timeout_cb, loop);
+  g_main_loop_run (loop);
+  g_source_remove (timeout_id);
+
+  /* Give the data a chance to leak */
+  g_timeout_add (2500, fingerprint_timeout_cb, loop);
+  g_main_loop_run (loop);
+
+  fail_unless (g_atomic_int_get (&data.rx) == 0,
+      "Data reached an endpoint that must reject its DTLS peer");
+  fail_unless (g_atomic_int_get (&data.failed) > 0,
+      "The DTLS connection was not reported as failed");
+  fail_unless (g_atomic_int_get (&data.connected) == 0,
+      "The DTLS connection was reported as connected");
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  gst_bus_remove_signal_watch (bus);
+  g_object_unref (bus);
+  g_object_unref (pipeline);
+  g_main_loop_unref (loop);
+  g_free (sender_sess_id);
+  g_free (receiver_sess_id);
+}
+
+GST_START_TEST (test_dtls_fingerprint_mismatch_data_channel)
+{
+  test_data_channel_fingerprint_mismatch (TRUE);
+  test_data_channel_fingerprint_mismatch (FALSE);
+}
+GST_END_TEST
+
 /*
  * End of test cases
  */
@@ -2981,6 +3875,20 @@ webrtcendpoint_test_suite (void)
   tcase_add_test (tc_chain, answerer_is_ice_controlling_with_ice_lite_offer);
   tcase_add_test (tc_chain, answerer_is_ice_controlled_with_full_ice_offer);
   tcase_add_test (tc_chain, offerer_is_ice_controlling);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_match);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_match_lowercase);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_any_of_several);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_mismatch_in_offer);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_mismatch_in_answer);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_bundle);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_preferred_hash);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_bundle_one_media_only);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_no_bundle_one_media_only);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_media_over_session);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_mismatch_data_channel);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_mismatch_bundle);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_missing_in_offer);
+  tcase_add_test (tc_chain, test_dtls_fingerprint_missing_in_answer);
   return s;
 }
 

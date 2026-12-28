@@ -239,6 +239,13 @@ kms_webrtc_rtcp_mux_connection_get_property (GObject * object,
 static void
 connected_cb (GstElement * dtlssrtpenc, gpointer self)
 {
+  KmsWebRtcRtcpMuxConnection *conn = KMS_WEBRTC_RTCP_MUX_CONNECTION (self);
+
+  if (!kms_webrtc_base_connection_verify_peer (KMS_WEBRTC_BASE_CONNECTION
+          (conn), conn->priv->tr)) {
+    return;
+  }
+
   kms_i_rtp_connection_connected_signal (self);
 }
 
@@ -277,8 +284,8 @@ kms_webrtc_rtcp_mux_connection_new (KmsIceBaseAgent * agent,
   g_signal_connect (priv->tr->sink->dtlssrtpenc, "on-key-set",
       G_CALLBACK (connected_cb), conn);
 
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr->sink->dtlssrtpenc, "rtcpmux", "dtlssrtpenc");
-  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr->src->dtlssrtpdec, "rtcpmux", "dtlssrtpdec");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr, priv->tr->sink->dtlssrtpenc, "rtcpmux", "dtlssrtpenc");
+  kms_webrtc_base_connection_add_dtls_component (KMS_WEBRTC_BASE_CONNECTION(conn), priv->tr, priv->tr->src->dtlssrtpdec, "rtcpmux", "dtlssrtpdec");
   
   return conn;
 }

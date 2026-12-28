@@ -41,6 +41,7 @@ G_BEGIN_DECLS
 #define KMS_WEBRTC_BASE_CONNECTION_UNLOCK(conn) \
   (g_rec_mutex_unlock (&KMS_WEBRTC_BASE_CONNECTION_CAST ((conn))->mutex))
 
+typedef struct _KmsWebRtcTransport KmsWebRtcTransport;
 typedef struct _KmsWebRtcBaseConnection KmsWebRtcBaseConnection;
 typedef struct _KmsWebRtcBaseConnectionClass KmsWebRtcBaseConnectionClass;
 
@@ -63,6 +64,14 @@ struct _KmsWebRtcBaseConnection
   guint max_port;
 
   gboolean stats_enabled;
+
+  /* Fingerprints (hash function and value, as in the SDP attribute) of the
+   * certificates that the remote SDP allows for the DTLS peer. NULL until a
+   * remote SDP has been processed. Protected by the mutex. */
+  GPtrArray *expected_peer_fingerprints;
+
+  /* DtlsConnectionSourceData of the DTLS elements of the connection */
+  GSList *dtls_components;
 };
 
 struct _KmsWebRtcBaseConnectionClass
@@ -96,7 +105,27 @@ void kms_webrtc_base_connection_set_latency_callback (KmsIRtpConnection *self, B
 void kms_webrtc_base_connection_collect_latency_stats (KmsIRtpConnection *self, gboolean enable);
 
 void kms_webrtc_base_connection_add_dtls_component (KmsWebRtcBaseConnection * self,
-    GstElement *dtls_componen, const gchar *component, const gchar *direction);
+    KmsWebRtcTransport *tr, GstElement *dtls_componen, const gchar *component,
+    const gchar *direction);
+
+/* Remote DTLS certificate verification (RFC 8842, section 5.1) */
+
+/* Sets the fingerprints that the DTLS peer is allowed to present, which have
+ * the form of the value of the SDP attribute: "<hash function> <hex bytes>".
+ * 'fingerprints' is NULL-terminated and may be empty, in which case the peer
+ * is accepted without verification. It replaces the previous ones atomically,
+ * unless 'append' is TRUE. */
+void kms_webrtc_base_connection_set_expected_peer_fingerprints (
+    KmsWebRtcBaseConnection * self, const gchar * const *fingerprints,
+    gboolean append);
+/* Checks the certificate that the peer presented in the DTLS handshake of the
+ * transport against the expected fingerprints. Opens the transport to media
+ * if it matches, and closes it otherwise. */
+gboolean kms_webrtc_base_connection_verify_peer (KmsWebRtcBaseConnection * self,
+    KmsWebRtcTransport * tr);
+/* To be called once the expected fingerprints of a negotiation are all set:
+ * checks again the certificates of the transports that are already open */
+void kms_webrtc_base_connection_recheck_peers (KmsWebRtcBaseConnection * self);
 
 G_END_DECLS
 #endif /* __KMS_WEBRTC_BASE_CONNECTION_H__ */
