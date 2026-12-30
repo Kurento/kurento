@@ -1251,12 +1251,9 @@ no_audiotestsrc:
   gst_element_sync_state_with_parent (tee);
   gst_element_sync_state_with_parent (capsfilter_sink);
   gst_element_sync_state_with_parent (adder);
-  gst_element_sync_state_with_parent (capsfilter_src);
-  gst_element_sync_state_with_parent (audiotestsrc);
 
   KMS_AUDIO_MIXER_LOCK (self);
 
-  g_hash_table_foreach (self->priv->agnostics, (GHFunc) link_new_adder, adder);
   g_hash_table_insert (self->priv->adders, g_strdup (padname), adder);
 
   srcname = g_strdup_printf ("src_%u", id);
@@ -1278,6 +1275,17 @@ no_audiotestsrc:
     gst_pad_set_active (pad, TRUE);
 
   if (gst_element_add_pad (GST_ELEMENT (self), pad)) {
+    /* Feed the adder only now: "pad-added" handlers normally link the new pad,
+     * and that requests a source pad from the tee. If this happens while the
+     * tee is forwarding its first events, the new tee pad can miss them for
+     * good (they were already sent to the other pads, but are not yet stored
+     * in the sink pad). Without the CAPS event, the agnosticbin that follows
+     * gets buffers but never configures its output, so it is always silent. */
+    g_hash_table_foreach (self->priv->agnostics, (GHFunc) link_new_adder,
+        adder);
+    gst_element_sync_state_with_parent (capsfilter_src);
+    gst_element_sync_state_with_parent (audiotestsrc);
+
     KMS_AUDIO_MIXER_UNLOCK (self);
     gst_bin_recalculate_latency (GST_BIN (self));
     return TRUE;
