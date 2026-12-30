@@ -663,6 +663,8 @@ kms_composite_mixer_handle_port (KmsBaseHub *mixer, GstElement *mixer_end_point)
   KMS_COMPOSITE_MIXER_LOCK (self);
 
   if (self->priv->videomixer == NULL) {
+    GstElement *capsfilter = NULL;
+
     self->priv->videomixer =
         kms_utils_element_factory_make ("compositor", PLUGIN_NAME);
     g_object_set (G_OBJECT (self->priv->videomixer), "background",
@@ -675,7 +677,6 @@ kms_composite_mixer_handle_port (KmsBaseHub *mixer, GstElement *mixer_end_point)
         self->priv->mixer_video_agnostic, NULL);
 
     if (self->priv->videotestsrc == NULL) {
-      GstElement *capsfilter;
       GstCaps *filtercaps;
       GstPad *pad;
       GstPadTemplate *sink_pad_template;
@@ -721,15 +722,23 @@ kms_composite_mixer_handle_port (KmsBaseHub *mixer, GstElement *mixer_end_point)
           self->priv->videomixer, GST_OBJECT_NAME (pad));
       g_object_set (pad, "xpos", 0, "ypos", 0, "alpha", 0.0, NULL);
       g_object_unref (pad);
+    }
 
+    /* Link everything first, and then start the elements from sink to source.
+     * If the live videotestsrc pushes its first buffer before the compositor is
+     * active (FLUSHING), or the compositor pushes before it is linked
+     * (NOT_LINKED), the streaming task that gets that flow return stops and is
+     * never started again: the hub has no video output until some other input
+     * arrives, and a RecorderEndpoint connected to it writes an empty file. */
+    gst_element_link (self->priv->videomixer, self->priv->mixer_video_agnostic);
+
+    gst_element_sync_state_with_parent (self->priv->mixer_video_agnostic);
+    gst_element_sync_state_with_parent (self->priv->videomixer);
+
+    if (capsfilter != NULL) {
       gst_element_sync_state_with_parent (capsfilter);
       gst_element_sync_state_with_parent (self->priv->videotestsrc);
     }
-
-    gst_element_sync_state_with_parent (self->priv->videomixer);
-    gst_element_sync_state_with_parent (self->priv->mixer_video_agnostic);
-
-    gst_element_link (self->priv->videomixer, self->priv->mixer_video_agnostic);
   }
 
   if (self->priv->audiomixer == NULL) {
