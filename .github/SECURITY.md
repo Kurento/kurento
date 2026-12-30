@@ -6,8 +6,8 @@ Security fixes are released only for the latest minor release of Kurento 7.x. Us
 
 | Version | Supported |
 | ------- | --------- |
-| 7.3.x   | Yes       |
-| < 7.3   | No        |
+| 7.4.x   | Yes       |
+| < 7.4   | No        |
 
 ## Reporting a vulnerability
 
