@@ -51,7 +51,7 @@ remove_maven_artifacts_from_staging() {
     log "Dropping staging repository: $REPO_KEY"
 
     local DROP_RESPONSE
-    DROP_RESPONSE=$(curl -s -i -X POST \
+    DROP_RESPONSE=$(curl -s -i -X DELETE \
         -H "Authorization: Bearer $TOKEN" \
         "https://ossrh-staging-api.central.sonatype.com/manual/drop/repository/${REPO_KEY}")
 
@@ -277,6 +277,17 @@ PROJECT_VERSION="$(get_version.sh "${GET_VERSION_ARGS[@]}")" || {
 }
 
 log "Build and deploy version: $PROJECT_VERSION"
+
+# Release versions go to the Maven Central staging area, where all uploads from
+# the same user and IP address share one open repository. If a previous build
+# failed, its artifacts might still be there: drop them, so they don't get mixed
+# with the ones from this project.
+if [[ $PROJECT_VERSION != *-SNAPSHOT ]]; then
+    remove_maven_artifacts_from_staging || {
+        log "ERROR: Command failed: remove_maven_artifacts_from_staging"
+        exit 1
+    }
+fi
 
 # Always deploy to snapshots repository.
 # Having all versions (snapshot or not) in the snapshots repository can be handy

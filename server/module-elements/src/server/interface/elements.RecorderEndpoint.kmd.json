@@ -221,6 +221,7 @@
 </p>
 <p>These are the valid combinations of container and codec:</p>
 <table>
+  <caption>Valid combinations of container and video codec</caption>
   <tr><th>Container</th><th>H264</th><th>H265</th><th>VP8</th><th>VP9</th><th>AV1</th></tr>
   <tr><td>MP4</td><td>yes</td><td>yes</td><td>no</td><td>no</td><td>yes</td></tr>
   <tr><td>MKV</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>

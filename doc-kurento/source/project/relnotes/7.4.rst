@@ -1,10 +1,8 @@
 ======================================
-Kurento 7.4 Release Notes (UNRELEASED)
+Kurento 7.4 Release Notes
 ======================================
 
-This page collects the changes that are being added to the next release.
-
-Kurento 7.4.0 has not been released yet.
+Kurento 7.4.0 was originally released on 28 December 2026.
 
 See https://doc-kurento.readthedocs.io/en/latest/project/relnotes/7.4.html for the latest version of this document.
 

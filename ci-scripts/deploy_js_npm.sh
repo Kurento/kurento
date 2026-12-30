@@ -65,8 +65,10 @@ fi
 projectName="$(jq --raw-output '.name' package.json)"
 localVersion="$(jq --raw-output '.version' package.json)"
 localRelease="$(echo "$localVersion" | awk -F '-' '{print $1}')"
-# If npm info returns an error, don't stop the script, just set pubVersion to an empty string
-pubVersion="$(npm info --json "$projectName" 2>/dev/null | jq --raw-output '.version' || echo '')"
+# If npm info returns an error (e.g. the package is not in the registry yet),
+# don't stop the script, just set pubVersion to an empty string. The JSON of the
+# error has no version: use `// empty` to not get the string "null".
+pubVersion="$(npm info --json "$projectName" 2>/dev/null | jq --raw-output '.version // empty' || echo '')"
 if [[ -n "$pubVersion" ]]; then
     pubRelease="$(echo "$pubVersion" | awk -F '-' '{print $1}')"
 else
@@ -84,7 +86,7 @@ if [[ "$localVersion" != "$localRelease" ]]; then
 fi
 
 # Don't deploy versions lower than what is already published.
-if dpkg --compare-versions "$localRelease" le "$pubRelease"; then
+if [[ -n "$pubRelease" ]] && dpkg --compare-versions "$localRelease" le "$pubRelease"; then
     log "Skip deploying: local version <= public version"
     exit 0
 fi

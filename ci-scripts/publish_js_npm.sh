@@ -147,6 +147,10 @@ fi
 # Publish
 # =======
 
+# Use absolute paths: NPM takes a relative path like "dir/file.tgz" for a GitHub
+# repository ("user/repo"), and tries to clone it instead of reading the file.
+CFG_TARBALLS_DIR="$(realpath "$CFG_TARBALLS_DIR")"
+
 mapfile -t TARBALLS < <(find "$CFG_TARBALLS_DIR" -type f -name '*.tgz' | sort)
 
 if [[ ${#TARBALLS[@]} -eq 0 ]]; then
