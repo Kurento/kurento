@@ -1,9 +1,9 @@
-kurento-module-crowddetector (7.4.0-1kurento1) UNRELEASED; urgency=medium
+kurento-module-crowddetector (7.5.0-1kurento1) UNRELEASED; urgency=medium
 
   [ Juan Navarro ]
   * UNRELEASED
 
- -- Kurento <kurento@openvidu.io>  Thu, 10 Dec 2026 12:02:29 +0000
+ -- Kurento <kurento@openvidu.io>  Wed, 30 Dec 2026 11:42:07 +0000
 
 kms-crowddetector (6.18.0-0kurento1) testing; urgency=medium
 

@@ -1,0 +1,9 @@
+======================================
+Kurento 7.5 Release Notes (UNRELEASED)
+======================================
+
+Kurento 7.5.0 has not been released yet. This page collects the changes that will be part of it.
+
+See https://doc-kurento.readthedocs.io/en/latest/project/relnotes/7.5.html for the latest version of this document.
+
+To install Kurento Media Server: :doc:`/user/installation`.

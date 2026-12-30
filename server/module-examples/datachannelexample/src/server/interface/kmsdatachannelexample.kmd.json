@@ -1,6 +1,6 @@
 {
   "name": "datachannelexample",
-  "version": "7.4.0",
+  "version": "7.5.0-dev",
   "kurentoVersion": "^7.0.0",
   "code": {
     "api": {
