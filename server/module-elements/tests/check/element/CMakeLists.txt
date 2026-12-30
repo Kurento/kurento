@@ -117,6 +117,17 @@ target_link_libraries(test_webrtcendpoint
 #                      ${gstreamer-check-1.0_LIBRARIES}
 #                      ${KmsGstCommons_LIBRARIES})
 
+add_test_program(test_compositemixer_start compositemixer_start.c)
+add_dependencies(test_compositemixer_start ${LIBRARY_NAME})
+target_include_directories(test_compositemixer_start PRIVATE
+                           ${KmsGstCommons_INCLUDE_DIRS}
+                           ${gstreamer-1.0_INCLUDE_DIRS}
+                           ${gstreamer-check-1.0_INCLUDE_DIRS})
+target_link_libraries(test_compositemixer_start
+                      ${gstreamer-1.0_LIBRARIES}
+                      ${gstreamer-check-1.0_LIBRARIES}
+                      ${KmsGstCommons_LIBRARIES})
+
 add_test_program(test_dispatcheronetomany dispatcheronetomany.c)
 target_include_directories(test_dispatcheronetomany PRIVATE
                            ${KmsGstCommons_INCLUDE_DIRS}
