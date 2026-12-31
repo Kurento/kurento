@@ -3410,6 +3410,12 @@ kms_base_rtp_endpoint_init (KmsBaseRtpEndpoint * self)
     return;
   }
 
+  // By default, rtpsession adds the configured pipeline latency to the time it
+  // uses for RTCP Sender Reports. Kurento doesn't configure any, and in that case
+  // GStreamer >= 1.22 discards the time of each packet, so the RTP time of the
+  // reports is unrelated to the RTP packets. Use the capture time instead.
+  g_object_set (self->priv->rtpbin, "rtcp-sync-send-time", FALSE, NULL);
+
   g_signal_connect (self->priv->rtpbin, "request-pt-map",
       G_CALLBACK (kms_base_rtp_endpoint_rtpbin_request_pt_map), self);
 
